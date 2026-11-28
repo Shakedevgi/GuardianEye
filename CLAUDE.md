@@ -257,22 +257,26 @@ meta-goal is itself part of what gets documented (see docs-agent below) — it i
 not a side note.
 
 **Use agents where they help, not by default** (changed 2026-11-28, Shaked).
-The main session now does most implementation work itself, especially
-context-heavy debugging where a fresh agent would have to rebuild everything
-the session already knows. docs-agent keeps its full role. cv-agent,
-backend-agent and ui-agent stay available for independent, self-contained work
-but are optional. When and why an agent was or wasn't worth it is itself a
-finding for the workflow narrative.
+The main session does the implementation itself: GuardianEye's changes are
+tightly coupled and lean on context from live runs, which a fresh agent would
+have to rebuild. Agents are kept where an independent pair of eyes is the
+point. cv-agent, backend-agent and ui-agent were retired the same day (moved
+to `.claude/agents-archive/`, restorable with one `git mv`). When and why an
+agent was or wasn't worth it is itself a finding for the workflow narrative.
+
+Normal flow for a real change: main session plans → Shaked/Yahli say go →
+main session builds → **review-agent** tries to break it → main session fixes
+→ **docs-agent** documents → commit.
 
 - **Orchestrator / main session** — Shaked/Yahli talking to the main Claude
-  Code session. Plans, implements, and delegates when delegation actually
-  saves effort; Shaked/Yahli make final calls.
-- **cv-agent** (optional) — camera capture, YOLO (baseline + fine-tuning),
-  hazard map, proximity/risk scoring, rolling video buffer.
-- **backend-agent** (optional) — FastAPI server, MJPEG streaming,
-  events/status/clips API, SQLite schema and queries.
-- **ui-agent** (optional) — Flet desktop + web shell, wired to the FastAPI
-  backend only.
+  Code session. Plans, implements, and makes the call on when an agent is
+  worth it; Shaked/Yahli make final decisions.
+- **review-agent** — independent, read-only code reviewer, run before
+  committing a real change. Runs the tests and actively tries to break the
+  change against GuardianEye's safety rules: never silently lose a hazard, a
+  parent's decision survives, nothing diagnostic on the served picture, and
+  so on. Added 2026-11-28 after docs-agent happened to catch a safety hole
+  that the author and the tests missed.
 - **docs-agent** — full read access to the whole repo. Not just a scribe: it
   audits whether a phase's actual code matches what the phase claimed to
   deliver, teaches the phase back to the team in plain language, keeps a

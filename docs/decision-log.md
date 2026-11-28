@@ -4769,3 +4769,18 @@ in its implementation and don't change its intent:
 - Still open: the pixel check is grayscale-only (gap 12 item 3).
 Tests: cv 151, server 26, persistence 16, ui 26, all passing. Not verified
 live.
+
+### 2026-11-28 — Agent stack: add review-agent, retire cv/backend/ui agents
+
+Shaked approved. **Added `review-agent`** (`.claude/agents/review-agent.md`,
+read-only, Bash for tests and git). It reviews a change before commit, runs
+the four test scripts, and actively tries to break the change against a
+GuardianEye safety checklist. Why: docs-agent caught a real "object silently
+lost forever" hole in the two-witness gate, but only by luck while auditing
+docs, and it has no terminal to run tests. Bug-hunting deserves a dedicated
+role. **Retired cv-agent, backend-agent and ui-agent** to
+`.claude/agents-archive/`, kept and restorable. Why: the main session did
+their work better itself; a cold-start agent rebuilt context the session
+already had. **docs-agent stays**, slimmed to documentation, teaching, the
+decision log, the workflow narrative, and a "does the code match the claims"
+audit. Flow: plan → go → build → review-agent → fix → docs-agent → commit.
