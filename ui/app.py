@@ -218,12 +218,9 @@ def build_app(args: argparse.Namespace):
         def dismiss_clicked(entry_id: int):
             _fire(review_action(api.review_dismiss, entry_id))
 
-        def skip_clicked():
-            _fire(review_action_no_id(api.review_skip))
-
         review_panel = ReviewPanel(
             page, on_confirm=confirm_clicked, on_dismiss=dismiss_clicked,
-            on_skip=skip_clicked, on_close=lambda: show_panel("live"),
+            on_close=lambda: show_panel("live"),
         )
         review_panel.set_dev_mode(state["dev_mode"])
 
@@ -304,14 +301,6 @@ def build_app(args: argparse.Namespace):
                 await asyncio.to_thread(fn, entry_id)
             except ReviewNotCurrent as exc:
                 review_panel.show_error(f"That item moved on: {exc.reason}")
-            except ReviewCommandFailed as exc:
-                review_panel.show_error(f"Camera loop did not respond: {exc}")
-            except ApiError as exc:
-                review_panel.show_error(str(exc))
-
-        async def review_action_no_id(fn) -> None:
-            try:
-                await asyncio.to_thread(fn)
             except ReviewCommandFailed as exc:
                 review_panel.show_error(f"Camera loop did not respond: {exc}")
             except ApiError as exc:

@@ -38,7 +38,7 @@ class NotReady(Exception):
 
 
 class ReviewCommandFailed(Exception):
-    """A review confirm/dismiss/skip call whose backend replied with a
+    """A review confirm/dismiss call whose backend replied with a
     real 503 'frame loop did not respond' - a genuine wedged-loop signal,
     per backend/API.md. NOT retried silently by this client; the caller
     decides how to surface it."""
@@ -149,9 +149,6 @@ class ApiClient:
 
     def review_dismiss(self, entry_id: int) -> dict:
         return self._review_command(f"/review/{entry_id}/dismiss")
-
-    def review_skip(self) -> dict:
-        return self._review_command("/review/skip")
 
     def _review_command(self, path: str) -> dict:
         result = self._post(path)

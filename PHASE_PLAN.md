@@ -157,7 +157,8 @@ blanket pass:
   report alone.
 - **(a) "a parent can tap through the room's objects"** is met at the logic
   layer only (the scan/confirm/dismiss/re-raise state machine is real,
-  tested, and live-verified) — the *keyboard* h/n/s loop that exercises it
+  tested, and live-verified) — the *keyboard* h/n/s loop (the `s` key was
+  removed 2026-11-28) that exercises it
   is a developer stand-in, not a parent-usable interaction. That interaction
   is explicitly Phase 8's job.
 - **One specific, safety-critical path was code-and-test-verified but NOT
@@ -274,7 +275,10 @@ blanket pass:
   because `AlertManager` keys events on `(person_id, hazard_id)` and a
   re-acquired person id starts a new event. Not Phase 6's mechanism to fix,
   but flagged as a precondition worth resolving before Phase 8 builds a
-  parent-facing event history on top of this data.
+  parent-facing event history on top of this data. **Amendment, 2026-11-28:**
+  `AlertManager` now keys proximity events by hazard id alone, so this
+  specific split no longer happens in code (unit-tested, not yet live-
+  verified); `PersonTracker` itself still renumbers.
 - **No `ended_at` column on `events`, by design** (decision 3: only voiced
   signals are persisted, and `AlertManager`'s "closed" signal is never
   voiced) — well documented in `backend/db.py` and `backend/API.md`, but its
@@ -305,7 +309,8 @@ blanket pass:
 above, which is left in place rather than rewritten:**
 
 1. **Hazard-review endpoints are in scope** (`/review`, plus confirm/dismiss/
-   skip). Not in the original goal line, added deliberately: Phase 4's own
+   skip; **skip was removed 2026-11-28** — a parent answers hazard / not a
+   hazard, nothing else). Not in the original goal line, added deliberately: Phase 4's own
    closure named the keyboard `h`/`n`/`s` loop "a developer stand-in...
    explicitly Phase 8's job" to become a real parent interaction — and Phase 8
    cannot build that against an API that doesn't exist. Shipping Phase 7
@@ -379,7 +384,9 @@ blanket pass:
 - **A real defect, found correctly and mis-graded, not missed:** `/review`'s
   first draft derived its `queue` as "every hazard whose `state` is
   `pending`," which diverges from the real `ReviewQueue` right after a skip
-  (queue empty, entries still pending) — Phase 8 would have offered a parent
+  (queue empty, entries still pending; skip itself was removed 2026-11-28,
+  but the fix still matters because a restored entry re-joins the queue at
+  the back) — Phase 8 would have offered a parent
   items `confirm`/`dismiss` fail closed on. backend-agent found this and
   reported it as a documentation caveat rather than a defect; fixed via
   `ReviewQueue.ids()` published end-to-end, with regression tests both
@@ -452,6 +459,15 @@ until:**
   kind of interaction a parent's own child will cause constantly (walking
   into frame near a tracked hazard), so this blocks Phase 8 done, full
   stop, until it is actually confirmed fixed live.
+  **Update 2026-11-28 (docs-agent):** no longer "unsolved", not yet closed.
+  Shaked marked it **solved on trial** after a live run with no double
+  alerts, and the same day's fixes removed two neighbouring causes of
+  repeated alerts (one proximity event per hazard instead of per person
+  number; unreviewed spots no longer forgotten and re-announced as new). It
+  stays a Phase 8 blocker until more live sessions stay clean; see
+  `docs/unsolved-gaps.md` items 1, 3, 4 and the new item 12 (a real
+  weakness the same-day gate introduced), and
+  `docs/phase-writeups/session-2026-11-28-alert-fixes.md`.
 - `PHASE_PLAN.md`'s own done-when line ("reachable from a tablet/phone
   browser... both showing live data") is met for VIDEO (confirmed smooth,
   `--web-max-fps 2`, 2026-09-11) but the "both showing live data" half needs

@@ -4605,3 +4605,167 @@ arbiter," which is a different fix) and now lists all six in order.
 extended with the full six-attempt saga as a new section 7, in the same
 technical+plain-language pairing style as the rest of that document, ending
 with the same "deferred to Shaked" outcome recorded here.
+
+### 2026-11-28 — Approval rule for changing CLAUDE.md decisions: plan + go-ahead from either Shaked or Yahli
+
+CLAUDE.md said "ask Shaked and Yahli before changing it", which read as
+needing both of them to approve every change. Shaked (2026-11-28), with
+Yahli's agreement, replaced it: before changing a decision, Claude tells
+Shaked or Yahli the plan (what changes and why) and waits for a clear
+go-ahead ("ok", "go", "go ahead" or similar) from either of them, then logs
+the change here in the same turn. Reason: one explicit go-ahead on a stated
+plan is the safeguard that matters, and needing both of them blocked small,
+already-agreed changes. Both Shaked and Yahli approved the two-witness /
+alert-fix plan discussed the same day; it has not been built yet.
+
+### 2026-11-28 — Subagents become optional; docs-agent stays
+
+Shaked: use agents only where they're useful. The main session now
+implements most work itself: a fresh cv/backend/ui agent has to rebuild
+context the session already has, which is wasted cost for tightly coupled
+debugging like the alert fixes. docs-agent keeps its full role (independent
+audit, plain-language teaching, workflow narrative), because a second pair of
+eyes that didn't write the code is exactly where an agent earns its cost.
+The other three agents stay defined and available for self-contained tasks.
+
+### 2026-11-28 — Alert fixes from the "still room" live run: two witnesses, longer memory, one alert per object, no skip, edges, bigger spots
+
+Plan approved by Shaked and Yahli before any code. Evidence: two live runs
+recorded today (`~/Desktop/Screen Recording 2026-11-28 at 22.14.34.mov` and
+`... 22.27.18.mov`, since removed from the Desktop) plus `realarm.log`, read
+second by second against the on-screen hazard-map counters.
+
+**What the evidence showed.** In a 2-minute run with nothing added to the
+room, "New object detected" kept firing. The blue (first-scan) count fell
+12 → 7 while new orange (NEW) entries kept appearing, with the total steady
+at ~15: the same spots were being forgotten and re-discovered as new. Cause:
+unreviewed scan entries were removed after `SCAN_CONSECUTIVE_SCANS_REQUIRED`
+(2) missed scans, about 10 seconds. The 2026-08-30 fix
+(`JUDGED_ABSENT_SCANS_REQUIRED`) had only protected confirmed/dismissed
+spots. Pressing skip (which cleared the whole queue) had left all 12 spots
+unreviewed and so unprotected.
+
+**Changes (all in `cv/risk_engine.py` unless noted):**
+- **Two witnesses** (`QuietReference`, `ARRIVAL_CHANGE_FRAC` = 0.15,
+  `QUIET_SECONDS_REQUIRED` = 3.0). Outside the first scan cycle, a scan spot
+  new to the map only becomes a provisional or arrival if its pixels changed
+  versus a reference picture taken at the last quiet scan (nobody tracked
+  for 3s). The reference refreshes after each quiet scan but keeps old
+  pixels under still-provisional spots, so a just-dropped object can't be
+  absorbed before it's confirmed. No reference yet → treated as changed
+  (the old behaviour). CLAUDE.md decision 3 updated. The threshold is an
+  unmeasured first guess; every gated spot prints `[arrival] ...
+  change_frac=` so the next run gives real numbers.
+- **Longer memory + restore** (`UNREVIEWED_ABSENT_SCANS_REQUIRED` = 12,
+  ~1 min; `HazardMap._forgotten`; `ScanDiffResult.restored`). Removed
+  entries are kept in memory, and a forgotten spot seen again unchanged is
+  put back as it was (same id, same state); pending ones re-enter the review
+  queue silently.
+- **Named detections** (`propose_named`): a fridge/oven/microwave/socket
+  first detected mid-session in an unchanged spot joins as first-scan (blue,
+  no alert). In the earlier run YOLO intermittently labelled a wooden
+  cabinet "refrigerator" and it kept alerting as NEW.
+- **One proximity event per hazard** (`AlertManager.update_proximity`).
+  Events were keyed `(person_id, hazard_id)`; PersonTracker renumbered one
+  walk-in #1 → #2 → #3 → #6, and every new number opened a new event and a
+  new alert (5 alerts in ~13s in the first run). Now keyed by hazard: the
+  closest zone wins, and the event keeps the latest person id.
+- **Skip removed** everywhere: the `s` key, `ReviewQueue.skip_remaining`,
+  `POST /review/skip` (`backend/server.py`, `backend/API.md`), and the "Skip
+  all for now" button and client call (`ui/views/review.py`, `ui/app.py`,
+  `ui/api_client.py`). Shaked: review is hazard / not a hazard, nothing else.
+  CLAUDE.md decision 1 updated.
+- **Edge spots ignored** (`touches_frame_edge`, `SCAN_EDGE_MARGIN_FRAC` =
+  0.01). Spots cut off by the frame border flickered the most in the run.
+- **Bigger spots allowed** (`SCAN_MAX_AREA_FRAC` = 0.05, back to the
+  pre-2026-08-12 value; the research tool's `MAX_AREA_FRAC` stays 0.01).
+  Tested offline on a frame from the run: both TV remotes WERE segmented but
+  dropped for size (0.0116 and 0.0179 of the frame). It wasn't their shape,
+  as guessed beforehand: the diagonal remote's extent was 0.43, above
+  `MIN_EXTENT` 0.35. Caveat: tested on one frame re-scaled from a screen
+  recording, not the camera's own image.
+- **Debug IDs** (`draw_debug_ids`): the local OpenCV window labels every
+  entry `#id`, including dismissed ones (thin grey box), so terminal lines
+  like `[fingerprint] entry #18` can be matched to a box. Not drawn on the
+  served `/video_feed` (decision 1). Prompted by entry #18, which read 40–64%
+  "changed" in a still scene and re-raised twice. It isn't diagnosed yet.
+- **`start.sh`** exports `PYTHONUNBUFFERED=1`. Piped output (`| tee`) was
+  block-buffered and the first run's log lost every ALERT line.
+
+**Verified:** cv 146, backend server 26, persistence 16, ui 26 tests, all
+passing, including new tests for each change. **Not verified live yet.**
+The next run should show zero new-object alerts in a still room and one
+alert for a really dropped object.
+
+### 2026-11-28 — docs-agent audit of the alert-fix change set above (read-only on code; no Bash, tests not re-run)
+
+Result: every claim in the entry above was found in the code as described
+(constants, `QuietReference`, `_forgotten`/`restored`, named-detection gate,
+hazard-keyed `update_proximity`, skip removed end to end, `PYTHONUNBUFFERED`,
+and `draw_debug_ids` drawn only after the served JPEG is published, so it
+cannot reach `/video_feed` or saved clips). The test-function counts match
+the claim (146/26/16/26 as counted by `def test_`; pass/fail not re-run by
+me). The code is NOT wrong about what it says, but the entry's sentence "a
+just-dropped object can't be absorbed before it's confirmed" holds only if
+the scan sees the object again on the very next scan, and it states the gate's
+cost incompletely. Findings (full detail in `docs/unsolved-gaps.md` item 12
+and `docs/phase-writeups/session-2026-11-28-alert-fixes.md`):
+
+- **Silent loss (medium-high):** if the second sighting is missed, the
+  provisional is dropped and the next quiet refresh copies the object into
+  the reference, so it never arrives (and, having no map entry, never gets an
+  approach alert either). `cv/risk_engine.py` ~1348-1379 and main() ~3140.
+- **Unchanged-and-unknown spots are dropped, not proposed (medium):** only
+  scan #0 counts as the "first scan", so a real object the segmenter missed
+  there is never queued for review; a named fridge in the same situation is
+  queued as blue (inconsistent). `cv/risk_engine.py` ~1358-1373.
+- **Grayscale blind spot (low-medium):** the pixel check compares blurred
+  brightness only.
+- **Restoring a forgotten DISMISSED entry keeps the re-raise working**
+  (fingerprint and its stable bbox are untouched by forgetting/restoring),
+  but no test asserts this and `changed_scans` is carried over uncleared.
+- **Housekeeping (low):** `SCAN_CONSECUTIVE_SCANS_REQUIRED` no longer
+  controls anything (the "two sightings" rule is hard-coded and removal uses
+  the two new constants) yet its comments still say it does; a person-
+  occlusion test loops `SCAN_CONSECUTIVE_SCANS_REQUIRED + 2` = 4 scans and
+  calls it "the exact absence budget", which is now 12, so its
+  `removed == []` assertion no longer discriminates (its `absent_scans == 0`
+  assertion still does); stale `h/n/s` wording remains in code comments and
+  in the `--help` description string (`cv/risk_engine.py` ~2721); stale
+  "(person, hazard) pair" wording in AlertEvent/AlertManager comments.
+- **Docs fixed by docs-agent in this pass:** `backend/API.md` (the
+  person-id-churn note), `docs/unsolved-gaps.md` (item 1's stale keying
+  claim, new item 12), `PHASE_PLAN.md` (Phase 6 amendment, Phase 7 and
+  Phase 4 skip notes, Phase 8 CRITICAL bullet now "solved on trial").
+  Historical mentions of skip in earlier write-ups and the Phase 8 design
+  mock-ups under `docs/design/phase-8/` were left as they are: they record
+  what was true then.
+
+### 2026-11-28 — Two fixes from docs-agent's audit of the two-witness change
+
+docs-agent found that the first version could LOSE a real object silently,
+not just delay it. If the scan missed a just-dropped object on the wrong
+scan, the next reference refresh copied it into the "normal room" picture.
+After that it read as unchanged forever: no arrival, no approach alert. It
+also found that an unchanged spot the map didn't know was dropped outright,
+so a real object the first scan missed never reached review. Both were
+fixed the same day, within the already-approved plan, because both are bugs
+in its implementation and don't change its intent:
+- `QuietReference.update(frame, known_bboxes, protected_bboxes)` absorbs
+  only small changes (below the same 25-grey-level step region_change_frac
+  counts as "changed"; that's lighting drift), plus anything inside a spot
+  the map knows. Big unexplained changes keep the old pixels, so they keep
+  reading as "changed". A whole-frame jump (`REFERENCE_GLOBAL_CHANGE_FRAC` =
+  0.25: lamp, sun) is absorbed entirely, a named rare tradeoff. The failure
+  left is the safe direction: an unexplained big change (say, a moved chair)
+  can still let scan flicker on it alert.
+- An unchanged, unknown scan spot becomes a blue first-scan provisional
+  (review queue, no alert), the same as `propose_named`. If either sighting
+  read "changed", it still arrives as NEW.
+- Housekeeping from the same audit: stale `h/n/s`, `(person, hazard) pair`
+  and `SCAN_CONSECUTIVE_SCANS_REQUIRED` wording fixed, including the
+  `--help` text. The occlusion test now covers the real 12-scan budget.
+  Forgetting an entry now also resets its `changed_scans`.
+- Still open: the pixel check is grayscale-only (gap 12 item 3).
+Tests: cv 151, server 26, persistence 16, ui 26, all passing. Not verified
+live.

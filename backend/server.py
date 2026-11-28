@@ -25,7 +25,7 @@ PersonTracker / AlertManager directly - those objects are Layer A/B state and
 belong to the loop thread alone. Handlers instead:
   1. read a published, immutable SNAPSHOT (SharedState) that the loop thread
      hands over once per frame, and
-  2. request state changes (confirm/dismiss/skip) through a COMMAND QUEUE
+  2. request state changes (confirm/dismiss) through a COMMAND QUEUE
      that only the loop thread drains, once per frame, so there is still
      exactly one writer to Layer A state, full stop.
 
@@ -226,7 +226,8 @@ class CommandTimeout(Exception):
 
 class CommandQueue:
     """The one path by which an HTTP handler may request a Layer A state
-    change (confirm / dismiss / skip a review-queue entry).
+    change (confirm / dismiss a review-queue entry; skip was removed
+    2026-11-28).
 
     WHY A QUEUE INSTEAD OF CALLING hazard_map.confirm()/.dismiss() DIRECTLY
     FROM THE HTTP THREAD (restated here, not just in the module docstring,
@@ -237,7 +238,7 @@ class CommandQueue:
     Only the loop thread has a current frame at the moment it's needed - an
     HTTP handler calling in from outside has no frame of its own to offer,
     and grabbing a stale one would silently defeat the fingerprint's purpose.
-    Routing confirm/dismiss/skip alike through this queue, drained once per
+    Routing confirm/dismiss alike through this queue, drained once per
     frame by the loop thread, keeps exactly one writer to Layer A state
     (HazardMap/ReviewQueue) full stop, and means the loop thread always has
     a real, current frame in hand when a handler needs one.
@@ -496,9 +497,10 @@ def create_app(shared: SharedState, commands: CommandQueue, db_path: str = DEFAU
         # The real FIFO membership, published by cv-agent's
         # ReviewQueue.ids(). This was briefly derived here as "every hazard
         # whose state is pending" instead, which is a DIFFERENT set and was
-        # wrong in a way worth recording so it isn't reintroduced: after a
-        # skip ('s' / POST /review/skip) the queue is empty while every one
-        # of those entries is still PENDING, so the derived version returned
+        # wrong in a way worth recording so it isn't reintroduced: the queue
+        # and "every pending entry" can differ (historically after a skip,
+        # removed 2026-11-28, the queue was empty while every entry was still
+        # PENDING), so the derived version returned
         # `length: 0` alongside a non-empty `queue` in the same payload - and
         # a Phase 8 UI rendering it would offer a parent items no
         # confirm/dismiss call can act on (the loop-side handlers fail closed
@@ -528,10 +530,6 @@ def create_app(shared: SharedState, commands: CommandQueue, db_path: str = DEFAU
     @app.post("/review/{entry_id}/dismiss")
     def review_dismiss(entry_id: int):
         return _submit_command("dismiss", entry_id)
-
-    @app.post("/review/skip")
-    def review_skip():
-        return _submit_command("skip", None)
 
     return app
 

@@ -208,10 +208,10 @@ def test_command_queue_handler_raising_does_not_kill_queue():
     assert "boom" in results["first"]["error"]
 
     # Queue must still work for a subsequent, well-behaved command.
-    t2 = threading.Thread(target=submitter, args=("skip", None, "second"))
+    t2 = threading.Thread(target=submitter, args=("confirm", 2, "second"))
     t2.start()
     time.sleep(0.05)
-    commands.drain({"skip": lambda entry_id: {"ok": True}})
+    commands.drain({"confirm": lambda entry_id: {"ok": True}})
     t2.join(timeout=2.0)
     assert results["second"] == {"ok": True}
 
@@ -501,8 +501,8 @@ def test_review_queue_is_passed_through_not_derived_from_hazards():
 
     /review briefly built `queue` as "every hazard whose state is pending".
     That is a different set from the actual ReviewQueue, and the two diverge
-    in exactly the case a parent hits most: after a skip, the queue is empty
-    while all those entries are still PENDING. The derived version answered
+    whenever the queue is empty while entries are still PENDING (historically
+    after a skip; skip was removed 2026-11-28). The derived version answered
     `length: 0` and a non-empty `queue` in one payload, and a Phase 8 UI
     rendering it would offer items that confirm/dismiss refuse (the loop-side
     handlers fail closed on anything that is not the current candidate).
@@ -513,13 +513,13 @@ def test_review_queue_is_passed_through_not_derived_from_hazards():
     with tempfile.TemporaryDirectory() as tmp:
         client, shared, commands, db_path, clips_dir = _make_app(tmp)
 
-        # The post-skip state: entries still pending, queue genuinely empty.
+        # Queue genuinely empty while an entry is still pending.
         shared.publish(_fake_jpeg(), _status_dict(
             review_current_id=None, review_length=0, review_queue_ids=[]))
         body = client.get("/review").json()
         assert body["length"] == 0
         assert body["current_id"] is None
-        assert body["queue"] == [], "a skipped queue must be empty even though hazard 7 is still pending"
+        assert body["queue"] == [], "an empty queue must stay empty even though hazard 7 is still pending"
 
         # FIFO order must survive verbatim, not be re-sorted by hazard id.
         shared.publish(_fake_jpeg(), _status_dict(
@@ -551,22 +551,12 @@ def test_review_command_routes_round_trip_via_drain():
         assert results["resp"].json() == {"ok": True, "confirmed": 7}
 
 
-def test_review_skip_route():
+def test_review_skip_route_is_gone():
+    """Skip was removed 2026-11-28: a parent answers hazard / not a hazard."""
     with tempfile.TemporaryDirectory() as tmp:
         client, shared, commands, db_path, clips_dir = _make_app(tmp)
-        results = {}
-
-        def skip_call():
-            results["resp"] = client.post("/review/skip")
-
-        t = threading.Thread(target=skip_call)
-        t.start()
-        time.sleep(0.1)
-        commands.drain({"skip": lambda entry_id: {"ok": True, "skipped": True}})
-        t.join(timeout=2.0)
-
-        assert results["resp"].status_code == 200
-        assert results["resp"].json() == {"ok": True, "skipped": True}
+        resp = client.post("/review/skip")
+        assert resp.status_code in (404, 405, 422)
 
 
 def test_review_dismiss_command_timeout_returns_503():

@@ -20,7 +20,7 @@ full concurrency-model writeup — read it before touching `server.py`).
 - `backend/persistence.py` — `EventWriter`, clip insert/keep/discard/sweep,
   and the query functions below.
 - `backend/server.py` — FastAPI app: `SharedState` (published frame +
-  status snapshot), `CommandQueue` (confirm/dismiss/skip routed to the loop
+  status snapshot), `CommandQueue` (confirm/dismiss routed to the loop
   thread), `create_app()`, `start_server()`. See its module docstring for
   the concurrency model — uvicorn runs on a background daemon thread,
   cv-agent's `main()` keeps the main thread, on purpose.
@@ -181,10 +181,14 @@ it:
 - No `ended_at` — never synthesized here. `last_seen_at` on the row is the
   closest available "how recent" signal, not a precise close time (see
   `db.py`'s module docstring).
-- `PersonTracker` ID churn (real, confirmed in Phase 6) means one
-  continuous approach by the same child can appear as several rows with
-  different `person_id`s. Not a Phase 7 bug; a UI grouping "events" visually
-  should expect this.
+- `PersonTracker` ID churn (real, confirmed in Phase 6) used to mean one
+  continuous approach by the same child appeared as several rows with
+  different `person_id`s. Since 2026-11-28 proximity events are keyed by
+  hazard, not by (person, hazard), so a renumbered person continues the same
+  row. A row's `person_id` is the id the person had when the event OPENED
+  (`persistence.py` writes it only on insert), so it can differ from who is
+  nearest later. Not yet watched live; a UI should still not treat
+  `person_id` as a stable identity.
 
 ### `GET /clips?status=pending`
 `{"clips": [...]}`. `status` must be one of `pending` / `kept` / `discarded`
@@ -214,8 +218,8 @@ through verbatim: real FIFO membership, in decision order.
 
 Do **not** re-derive `queue` client-side as "every hazard whose `state` is
 `pending`" — that is a different set, and it was briefly wrong here for
-exactly that reason. After a skip (`POST /review/skip` or the `s` key) the
-queue is empty while all those entries are still `PENDING`, so the derived
+exactly that reason. The queue can be empty while entries are still
+`PENDING` (historically after a skip, removed 2026-11-28), so the derived
 version reported `length: 0` beside a non-empty `queue` in one payload and
 would offer a parent items that confirm/dismiss refuse. Ordering differs too
 (the queue is FIFO; `hazards` is id-ordered), so a derived "next up" names
@@ -227,8 +231,9 @@ id, because the queue is strictly FIFO by design (CLAUDE.md decisions 3/4).
 
 `503` before the first frame is published, same as `/risk_status`.
 
-### `POST /review/{entry_id}/confirm`, `POST /review/{entry_id}/dismiss`, `POST /review/skip`
-No body (`skip` also ignores any path param — there is none). Submits a
+### `POST /review/{entry_id}/confirm`, `POST /review/{entry_id}/dismiss`
+No body. (`POST /review/skip` was removed 2026-11-28: a parent answers
+hazard / not a hazard, nothing else.) Submits a
 command to the camera loop thread via `CommandQueue` and blocks (~1s
 default) for it to be drained once-per-frame. Returns the handler's result
 dict on success. `503` with a `"frame loop did not respond..."` detail

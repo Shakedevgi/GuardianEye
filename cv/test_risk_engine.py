@@ -327,7 +327,9 @@ def test_apply_scan_candidates_arrived_later_is_not_first_scan():
     assert diff.arrived[0].is_first_scan is False
 
 
-def test_apply_scan_candidates_removed_after_two_consecutive_absences():
+def test_apply_scan_candidates_unreviewed_removed_after_its_absence_budget():
+    """2026-11-28: unreviewed entries now survive UNREVIEWED_ABSENT_SCANS_
+    REQUIRED misses (was 2) - see that constant."""
     frame_diagonal = math.hypot(1920, 1080)
     frame = _solid_frame((100, 100, 100))
     hm = re.HazardMap()
@@ -336,14 +338,13 @@ def test_apply_scan_candidates_removed_after_two_consecutive_absences():
     hm.apply_scan_candidates([(100, 100, 200, 200)], frame, frame_diagonal, is_first_scan_cycle=False)
     assert len(hm.entries) == 1  # arrived
 
-    # One missed scan is not enough to remove it.
-    diff_miss1 = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False)
-    assert diff_miss1.removed == []
+    for _ in range(re.UNREVIEWED_ABSENT_SCANS_REQUIRED - 1):
+        diff_miss = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False)
+        assert diff_miss.removed == []
     assert len(hm.entries) == 1
 
-    # A second consecutive miss clears it.
-    diff_miss2 = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False)
-    assert len(diff_miss2.removed) == 1
+    diff_last = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False)
+    assert len(diff_last.removed) == 1
     assert len(hm.entries) == 0
 
 
@@ -374,7 +375,7 @@ def test_judged_entry_survives_the_absence_that_removes_an_unreviewed_one():
             hm.dismiss(entry_id, frame)
 
         # The exact absence that deletes an unreviewed entry.
-        for _ in range(re.SCAN_CONSECUTIVE_SCANS_REQUIRED):
+        for _ in range(re.UNREVIEWED_ABSENT_SCANS_REQUIRED):
             diff = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False)
             assert diff.removed == [], f"{judge}: judged entry removed by a routine miss"
 
@@ -413,10 +414,11 @@ def test_judged_entry_is_still_removed_after_a_long_enough_absence():
     assert hm.entries == []
 
 
-def test_unreviewed_entry_absence_budget_is_unchanged_by_the_judged_fix():
-    """Guards the fix's blast radius: PENDING entries must still expire fast.
-    A spot nobody has ruled on is cheap to re-propose, and letting those
-    linger for minutes would quietly fill the review queue with stale items."""
+def test_unreviewed_entry_absence_budget_is_shorter_than_judged():
+    """PENDING entries expire after UNREVIEWED_ABSENT_SCANS_REQUIRED (raised
+    from 2 on 2026-11-28 - forgetting them fast made them come back as brand
+    new and alert), still well under the judged budget."""
+    assert re.UNREVIEWED_ABSENT_SCANS_REQUIRED < re.JUDGED_ABSENT_SCANS_REQUIRED
     frame_diagonal = math.hypot(1920, 1080)
     frame = _solid_frame((100, 100, 100))
     spot = (100, 100, 200, 200)
@@ -425,11 +427,11 @@ def test_unreviewed_entry_absence_budget_is_unchanged_by_the_judged_fix():
     hm.apply_scan_candidates([spot], frame, frame_diagonal, is_first_scan_cycle=False)
     assert hm.entries[0].state == re.HAZARD_STATE_PENDING
 
-    for _ in range(re.SCAN_CONSECUTIVE_SCANS_REQUIRED - 1):
+    for _ in range(re.UNREVIEWED_ABSENT_SCANS_REQUIRED - 1):
         hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False)
     assert len(hm.entries) == 1
     diff = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False)
-    assert len(diff.removed) == 1, "unreviewed entries must still expire quickly"
+    assert len(diff.removed) == 1, "unreviewed entries must still expire eventually"
 
 
 def test_a_person_standing_on_an_entrys_spot_does_not_count_as_absence():
@@ -461,7 +463,7 @@ def test_a_person_standing_on_an_entrys_spot_does_not_count_as_absence():
     # The child stands there through the exact absence budget that would
     # otherwise remove an unreviewed entry - with a person occluding it the
     # whole time, none of it should count.
-    for _ in range(re.SCAN_CONSECUTIVE_SCANS_REQUIRED + 2):
+    for _ in range(re.UNREVIEWED_ABSENT_SCANS_REQUIRED + 2):
         diff = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False,
                                         person_boxes=[child])
         assert diff.removed == [], "occluded by a person - must not count as absence"
@@ -513,7 +515,7 @@ def test_a_person_elsewhere_in_frame_does_not_protect_an_unrelated_entry():
     hm.apply_scan_candidates([spot], frame, frame_diagonal, is_first_scan_cycle=True)
     hm.apply_scan_candidates([spot], frame, frame_diagonal, is_first_scan_cycle=False)
 
-    for _ in range(re.SCAN_CONSECUTIVE_SCANS_REQUIRED - 1):
+    for _ in range(re.UNREVIEWED_ABSENT_SCANS_REQUIRED - 1):
         hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False,
                                  person_boxes=[person_far_away])
     diff = hm.apply_scan_candidates([], frame, frame_diagonal, is_first_scan_cycle=False,
@@ -841,16 +843,9 @@ def test_review_queue_fifo_confirm_advances():
     assert len(q) == 0
 
 
-def test_review_queue_skip_remaining_clears_only_current_queue():
-    q = re.ReviewQueue()
-    q.enqueue(1)
-    q.enqueue(2)
-    q.skip_remaining()
-    assert len(q) == 0
-    assert q.current_id() is None
-    # New arrivals after a skip still enqueue normally.
-    q.enqueue(3)
-    assert q.current_id() == 3
+def test_review_queue_has_no_skip():
+    """Skip was removed 2026-11-28: a parent answers hazard / not a hazard."""
+    assert not hasattr(re.ReviewQueue(), "skip_remaining")
 
 
 def test_review_queue_discard_removes_specific_id_anywhere_in_queue():
@@ -1112,7 +1107,7 @@ def test_draw_hazard_box_draws_nothing_for_a_dismissed_entry():
 
 
 def test_review_candidate_label_includes_position_and_total():
-    assert re.review_candidate_label(1, 3) == "REVIEW 1/3 - h=hazard n=not s=skip queued"
+    assert re.review_candidate_label(1, 3) == "REVIEW 1/3 - h=hazard n=not a hazard"
     assert "REVIEW 0/" not in re.review_candidate_label(1, 5)
 
 
@@ -1881,8 +1876,8 @@ def test_build_risk_status_queue_is_real_membership_not_pending_hazards():
     which is a different set. This test pins the two cases where they
     diverge, both of which a parent-facing Phase 8 UI would render wrongly:
 
-      1. After skip_remaining(), the queue is empty while every one of those
-         entries is still PENDING - the derived version reported `length: 0`
+      1. The queue can be empty while entries are still PENDING (historically
+         after a skip, removed 2026-11-28) - the derived version reported `length: 0`
          next to a non-empty queue in the same payload, offering a parent
          items that confirm/dismiss would refuse (the loop-side handlers
          fail closed on anything that is not the current candidate).
@@ -1909,8 +1904,9 @@ def test_build_risk_status_queue_is_real_membership_not_pending_hazards():
     assert status["review_queue"]["current_id"] == c.id
     assert status["review_queue"]["length"] == 3
 
-    # Case 1: skip clears the queue but leaves all three entries PENDING.
-    review_queue.skip_remaining()
+    # Case 1: the queue empties while all three entries stay PENDING.
+    for _ in range(3):
+        review_queue.advance()
     status = re.build_risk_status(**kwargs)
 
     assert all(e.state == re.HAZARD_STATE_PENDING for e in hazard_map.entries)
@@ -2227,6 +2223,300 @@ def test_alert_dispatcher_closed_signals_never_reach_it():
     """
     assert re.audio_for_signal(_proximity_signal("red", kind="closed")) is None
 
+
+
+# --- 2026-11-28: two witnesses, restoring forgotten spots, edges, per-hazard
+# alert events --------------------------------------------------------------
+#
+# From a 2-minute live run of a still room that kept firing "New object
+# detected": the scan forgot spots it missed twice and re-discovered them as
+# brand new. A new-object alert now needs the scan AND a real pixel change
+# since the last quiet moment.
+
+_BIG = (1080, 1920, 3)
+_DIAG = math.hypot(1920, 1080)
+
+
+def _floor():
+    return _solid_frame((100, 100, 100), shape=_BIG)
+
+
+def _with_object(frame, bbox, color=(10, 10, 10)):
+    out = frame.copy()
+    x1, y1, x2, y2 = bbox
+    out[y1:y2, x1:x2] = color
+    return out
+
+
+def test_quiet_reference_unchanged_spot_reads_unchanged():
+    ref = re.QuietReference()
+    floor = _floor()
+    ref.update(floor)
+    assert ref.changed(floor, (100, 100, 200, 200)) is False
+
+
+def test_quiet_reference_new_object_reads_changed():
+    ref = re.QuietReference()
+    ref.update(_floor())
+    spot = (100, 100, 200, 200)
+    assert ref.changed(_with_object(_floor(), spot), spot) is True
+
+
+def test_quiet_reference_without_a_reference_errs_toward_changed():
+    assert re.QuietReference().changed(_floor(), (0, 0, 10, 10)) is True
+
+
+def test_quiet_reference_update_keeps_old_pixels_under_protected_boxes():
+    """A coin seen once and waiting for its second sighting must not be
+    copied into the "normal room" picture, or it would read as unchanged and
+    never alert."""
+    ref = re.QuietReference()
+    ref.update(_floor())
+    spot = (100, 100, 200, 200)
+    with_coin = _with_object(_floor(), spot)
+    ref.update(with_coin, protected_bboxes=[spot])
+    assert ref.changed(with_coin, spot) is True, "protected region was overwritten"
+    ref.update(with_coin, known_bboxes=[spot])  # once the map knows it, it may absorb it
+    assert ref.changed(with_coin, spot) is False
+
+
+def _settled_map_with_spot(spot, frame):
+    """A map whose first scan found `spot` (blue, unreviewed)."""
+    hm = re.HazardMap()
+    hm.apply_scan_candidates([spot], frame, _DIAG, is_first_scan_cycle=True)
+    hm.apply_scan_candidates([spot], frame, _DIAG, is_first_scan_cycle=False)
+    assert len(hm.entries) == 1 and hm.entries[0].is_first_scan
+    return hm
+
+
+def test_forgotten_spot_coming_back_unchanged_is_restored_not_arrived():
+    """The live bug itself: a spot missed for its whole absence budget, then
+    seen again with nothing changed, must come back as the SAME entry,
+    silently - never as a new arrival."""
+    spot = (300, 300, 400, 400)
+    frame = _with_object(_floor(), spot)
+    ref = re.QuietReference()
+    ref.update(frame)
+    hm = _settled_map_with_spot(spot, frame)
+    entry_id = hm.entries[0].id
+    for _ in range(re.UNREVIEWED_ABSENT_SCANS_REQUIRED):
+        hm.apply_scan_candidates([], frame, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert hm.entries == [], "should have been forgotten by now"
+    diff = hm.apply_scan_candidates([spot], frame, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert diff.arrived == []
+    assert [e.id for e in diff.restored] == [entry_id]
+    assert hm.entries[0].id == entry_id and hm.entries[0].is_first_scan
+
+
+def test_restored_spot_keeps_the_parents_decision():
+    spot = (300, 300, 400, 400)
+    frame = _with_object(_floor(), spot)
+    ref = re.QuietReference()
+    ref.update(frame)
+    hm = _settled_map_with_spot(spot, frame)
+    hm.dismiss(hm.entries[0].id, frame)
+    for _ in range(re.JUDGED_ABSENT_SCANS_REQUIRED):
+        hm.apply_scan_candidates([], frame, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert hm.entries == []
+    diff = hm.apply_scan_candidates([spot], frame, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert diff.arrived == [] and len(diff.restored) == 1
+    assert hm.entries[0].state == re.HAZARD_STATE_DISMISSED
+
+
+def test_scan_flicker_with_unchanged_pixels_never_alerts():
+    """A spot the scan proposes for the first time, in a place whose pixels
+    match the quiet reference, was in the room all along: it may join the map
+    as part of the starting state (blue, review queue) but never as a NEW,
+    alerting arrival."""
+    floor = _floor()
+    ref = re.QuietReference()
+    ref.update(floor)
+    hm = re.HazardMap()
+    hm.apply_scan_candidates([], floor, _DIAG, is_first_scan_cycle=True, quiet_ref=ref)
+    spot = (500, 500, 600, 600)
+    for _ in range(3):
+        diff = hm.apply_scan_candidates([spot], floor, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+        for entry in diff.arrived:
+            assert entry.is_first_scan, "unchanged pixels must never produce a NEW arrival"
+            assert not re.hazard_alerts_on_approach(entry)
+    assert len(hm.entries) == 1 and hm.entries[0].is_first_scan, \
+        "a pre-existing object must still reach review, not be dropped (docs-agent audit)"
+
+
+def test_quiet_reference_does_not_absorb_an_unproposed_new_object():
+    """docs-agent audit, 2026-11-28: if the scan misses a just-dropped coin,
+    the next refresh must NOT copy it into the "normal room" picture, or it
+    would read as unchanged forever and never alert."""
+    floor = _floor()
+    ref = re.QuietReference()
+    ref.update(floor)
+    spot = (500, 500, 560, 560)
+    with_coin = _with_object(floor, spot)
+    ref.update(with_coin, known_bboxes=[], protected_bboxes=[])  # scan missed it
+    assert ref.changed(with_coin, spot) is True
+
+
+def test_quiet_reference_absorbs_known_spots_and_small_drift():
+    floor = _floor()
+    ref = re.QuietReference()
+    ref.update(floor)
+    spot = (500, 500, 560, 560)
+    with_coin = _with_object(floor, spot)
+    ref.update(with_coin, known_bboxes=[spot])  # the map knows it now
+    assert ref.changed(with_coin, spot) is False
+    drift = _solid_frame((108, 108, 108), shape=_BIG)  # slight brightening, below the step
+    ref.update(drift)
+    assert ref.change_frac(drift, (0, 0, 400, 400)) == 0.0
+
+
+def test_quiet_reference_lighting_event_absorbs_everything():
+    floor = _floor()
+    ref = re.QuietReference()
+    ref.update(floor)
+    lamp_on = _solid_frame((200, 200, 200), shape=_BIG)  # whole frame jumps
+    ref.update(lamp_on)
+    assert ref.changed(lamp_on, (500, 500, 600, 600)) is False
+
+
+def test_missed_sighting_still_alerts_later():
+    """The exact audit scenario: coin dropped, scan proposes it once, misses
+    it the next scan (provisional dropped, reference refreshed), then sees it
+    again - it must still arrive as NEW."""
+    floor = _floor()
+    ref = re.QuietReference()
+    ref.update(floor)
+    hm = re.HazardMap()
+    hm.apply_scan_candidates([], floor, _DIAG, is_first_scan_cycle=True, quiet_ref=ref)
+    spot = (500, 500, 560, 560)
+    coin = _with_object(floor, spot)
+    hm.apply_scan_candidates([spot], coin, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    ref.update(coin, [e.bbox for e in hm.entries], hm.provisional_bboxes())
+    hm.apply_scan_candidates([], coin, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)  # missed
+    ref.update(coin, [e.bbox for e in hm.entries], hm.provisional_bboxes())
+    hm.apply_scan_candidates([spot], coin, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    ref.update(coin, [e.bbox for e in hm.entries], hm.provisional_bboxes())
+    diff = hm.apply_scan_candidates([spot], coin, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert len(diff.arrived) == 1 and not diff.arrived[0].is_first_scan
+
+
+def test_restored_dismissed_entry_keeps_its_fingerprint():
+    spot = (300, 300, 400, 400)
+    frame = _with_object(_floor(), spot)
+    ref = re.QuietReference()
+    ref.update(frame)
+    hm = _settled_map_with_spot(spot, frame)
+    hm.dismiss(hm.entries[0].id, frame)
+    for _ in range(re.JUDGED_ABSENT_SCANS_REQUIRED):
+        hm.apply_scan_candidates([], frame, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    hm.apply_scan_candidates([spot], frame, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    entry = hm.entries[0]
+    assert entry.fingerprint is not None and entry.fingerprint_bbox is not None
+    assert entry.changed_scans == 0
+
+
+def test_really_added_object_arrives_after_two_scans():
+    """A coin dropped on an empty floor: the scan sees it AND the pixels
+    changed - it arrives as NEW (alerts) on the second consecutive sighting,
+    even with the reference refreshed in between, because the provisional
+    region is protected."""
+    floor = _floor()
+    ref = re.QuietReference()
+    ref.update(floor)
+    hm = re.HazardMap()
+    hm.apply_scan_candidates([], floor, _DIAG, is_first_scan_cycle=True, quiet_ref=ref)
+    spot = (500, 500, 560, 560)
+    with_coin = _with_object(floor, spot)
+    diff1 = hm.apply_scan_candidates([spot], with_coin, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert diff1.arrived == []
+    ref.update(with_coin, hm.provisional_bboxes())  # main() refreshes after each quiet scan
+    diff2 = hm.apply_scan_candidates([spot], with_coin, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert len(diff2.arrived) == 1
+    assert diff2.arrived[0].is_first_scan is False
+    assert re.hazard_alerts_on_approach(diff2.arrived[0])
+
+
+def test_first_scan_spots_are_promoted_without_the_pixel_check():
+    """The room's starting state is never gated - those spots ARE the
+    reference."""
+    spot = (300, 300, 400, 400)
+    frame = _with_object(_floor(), spot)
+    ref = re.QuietReference()
+    hm = re.HazardMap()
+    hm.apply_scan_candidates([spot], frame, _DIAG, is_first_scan_cycle=True, quiet_ref=ref)
+    ref.update(frame, hm.provisional_bboxes())
+    diff = hm.apply_scan_candidates([spot], frame, _DIAG, is_first_scan_cycle=False, quiet_ref=ref)
+    assert len(diff.arrived) == 1 and diff.arrived[0].is_first_scan
+
+
+def test_named_detection_in_unchanged_spot_joins_as_first_scan():
+    """Live: a wooden cabinet intermittently read as "refrigerator" kept
+    alerting as NEW. A named object whose spot didn't change was there all
+    along."""
+    spot = (800, 200, 1200, 700)
+    frame = _with_object(_floor(), spot, color=(40, 90, 160))
+    ref = re.QuietReference()
+    ref.update(frame)
+    hm = re.HazardMap()
+    entry, created = hm.propose_named(spot, "refrigerator", _DIAG, is_first_scan=False,
+                                      frame=frame, quiet_ref=ref)
+    assert created and entry.is_first_scan
+    assert not re.hazard_alerts_on_approach(entry)
+
+
+def test_named_detection_in_changed_spot_is_still_new():
+    spot = (800, 200, 1200, 700)
+    ref = re.QuietReference()
+    ref.update(_floor())
+    # Dark enough to differ in grayscale (the comparison is grayscale).
+    frame = _with_object(_floor(), spot, color=(20, 20, 20))
+    hm = re.HazardMap()
+    entry, created = hm.propose_named(spot, "oven", _DIAG, is_first_scan=False,
+                                      frame=frame, quiet_ref=ref)
+    assert created and not entry.is_first_scan
+
+
+def test_touches_frame_edge():
+    assert re.touches_frame_edge((0, 500, 50, 550), 1920, 1080)
+    assert re.touches_frame_edge((900, 1060, 950, 1080), 1920, 1080)
+    assert not re.touches_frame_edge((900, 500, 950, 550), 1920, 1080)
+
+
+def test_scan_max_area_admits_a_tv_remote_sized_spot():
+    """Both remotes in the 2026-11-28 run measured 0.0116 and 0.0179 of the
+    frame and were dropped by the old 0.01 limit."""
+    assert re.SCAN_MAX_AREA_FRAC > 0.0179
+
+
+def test_alert_manager_person_renumbering_does_not_reopen_the_event():
+    """Live: one walk-in went person #1 -> #2 -> #3 and each new number fired
+    a fresh alert. The event now follows the hazard."""
+    mgr = re.AlertManager()
+    hazard = _hazard()
+    first = mgr.update_proximity({1: (hazard, 0.2, "orange")}, now=0.0)
+    assert [s.kind for s in first] == ["opened"]
+    again = mgr.update_proximity({2: (hazard, 0.2, "orange")}, now=0.5)
+    assert again == [], "a renumbered person must not reopen the same hazard's event"
+    escalated = mgr.update_proximity({3: (hazard, 0.05, "red")}, now=1.0)
+    assert [s.kind for s in escalated] == ["escalated"]
+    assert escalated[0].event.person_id == 3
+
+
+def test_alert_manager_two_people_near_one_hazard_is_one_event():
+    mgr = re.AlertManager()
+    hazard = _hazard()
+    signals = mgr.update_proximity({1: (hazard, 0.2, "orange"), 2: (hazard, 0.05, "red")}, now=0.0)
+    assert len(signals) == 1 and signals[0].event.zone == "red"
+
+
+def test_draw_debug_ids_labels_every_entry_including_dismissed():
+    hm = re.HazardMap()
+    frame = _floor()
+    a = hm._new_entry("object", (100, 100, 200, 200), re.HAZARD_ORIGIN_SCAN, is_first_scan=True)
+    b = hm._new_entry("object", (400, 400, 500, 500), re.HAZARD_ORIGIN_SCAN, is_first_scan=True)
+    hm.dismiss(b.id, frame)
+    image = frame.copy()
+    re.draw_debug_ids(image, hm)
+    assert not np.array_equal(image, frame)
 
 def run_all():
     tests = [obj for name, obj in sorted(globals().items()) if name.startswith("test_")]

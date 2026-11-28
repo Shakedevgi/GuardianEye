@@ -82,12 +82,13 @@ def _hazard_outline(hazard: Optional[dict]) -> str:
 
 class ReviewPanel:
     def __init__(self, page: ft.Page, on_confirm: Callable[[int], None],
-                 on_dismiss: Callable[[int], None], on_skip: Callable[[], None],
+                 on_dismiss: Callable[[int], None],
                  on_close: Callable[[], None]):
+        # No skip (removed 2026-11-28): a parent answers hazard / not a
+        # hazard, nothing else.
         self.page = page
         self._on_confirm = on_confirm
         self._on_dismiss = on_dismiss
-        self._on_skip = on_skip
         self._on_close = on_close
         self._current_id: Optional[int] = None
         # Real camera width from /risk_status - see _try_crop for why the
@@ -166,13 +167,8 @@ class ReviewPanel:
             border=ft.Border.all(1, BORDER_SUBTLE), on_click=self._dismiss_clicked,
             content=ft.Text("Not a hazard", size=17, color=TEXT_PRIMARY),
         )
-        self.skip_btn = ft.Container(
-            height=56, padding=ft.Padding.symmetric(horizontal=22), alignment=ft.Alignment.CENTER,
-            on_click=self._skip_clicked,
-            content=ft.Text("Skip all for now", size=16, color=TEXT_DIM),
-        )
         actions_row = ft.Row(spacing=12, controls=[
-            self.confirm_btn, self.dismiss_btn, ft.Container(expand=True), self.skip_btn,
+            self.confirm_btn, self.dismiss_btn,
         ])
 
         self.empty_done_btn = ft.Container(
@@ -338,10 +334,6 @@ class ReviewPanel:
         if self._current_id is not None:
             self.error_text.value = ""
             self._on_dismiss(self._current_id)
-
-    def _skip_clicked(self, e) -> None:
-        self.error_text.value = ""
-        self._on_skip()
 
 
 def _try_crop(jpeg: Optional[bytes], bbox, camera_width: Optional[int] = None) -> Optional[bytes]:

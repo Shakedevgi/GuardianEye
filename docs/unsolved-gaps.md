@@ -14,8 +14,34 @@ that closed it, don't just delete it.
 
 ---
 
-## 1. CRITICAL — "hazard detected" firing alongside a real proximity alert
-(unsolved after 6 fix attempts, 2026-09-12)
+## 1. SOLVED ON TRIAL — "hazard detected" firing alongside a real proximity alert
+(unsolved after 6 fix attempts, 2026-09-12; on trial since 2026-11-28)
+
+**Trial status (2026-11-28, Shaked):** marked solved on trial, not closed.
+In a 28-second live run (`~/Desktop/Screen Recording 2026-11-28 at
+22.14.34.mov`), Shaked noticed no double alerts, and the on-screen `ALERT:`
+lines confirm no two alerts fired at the same moment. Move this to
+"Resolved" only after more live sessions without the symptom. Reopen it if
+the symptom shows up again.
+
+**Related finding from the same run (feeds item 3, not this one):** one
+walk-in produced 5 alerts in ~13 seconds, one after another (not
+simultaneous). Cause, from the code as it was that day: `AlertManager` keyed
+each proximity event by `(person_id, hazard.id)`. So a new tracker ID
+(PersonTracker churn: #1 → #2 → #3 in one walk) opened a brand-new event,
+and each new event alerted. The same run also showed two false NEW hazards:
+a wooden cabinet labelled `refrigerator` by YOLO, and a room-scan spot
+re-proposed as NEW right next to an existing first-scan spot.
+
+**Update, 2026-11-28 (docs-agent, after the same-day fix):** the keying
+cause is fixed in code. `AlertManager.update_proximity`
+(`cv/risk_engine.py`, around line 1644) now keys events by hazard id alone,
+so a renumbered person no longer opens a new event. The tracker itself
+still renumbers people (see "Also open" below); only the alert layer was
+made immune to it. The fix has unit tests but has not been watched live.
+The recordings cited in this item and in item 4 were reportedly deleted
+from the Desktop after analysis (per `docs/decision-log.md`), so the
+evidence quoted here can no longer be re-checked from the files themselves.
 
 **Symptom, as reported live, repeatedly:** walking into frame produces
 `hazard_detected.wav` alongside a legitimate `baby_getting_close.wav` /
@@ -161,6 +187,16 @@ investigated. Not measured: no count of false alarms per session exists.
 A first step would be to log every alert during a normal session and label
 each one real or false, so it's clear which mechanism produces most of them.
 
+**2026-11-28 — investigated and fixed, awaiting live test.** Two live runs
+found the main causes: (a) unreviewed spots forgotten after 2 missed scans
+and re-discovered as "new", with no change in the room; (b) proximity alerts
+keyed by person number, so one walk-in renumbered #1 → #2 → #3 gave several
+alerts; (c) a cabinet labelled "refrigerator" alerting as NEW; (d) spots at
+the frame edge flickering. All four are addressed by the 2026-11-28 "two
+witnesses" change set (see `docs/decision-log.md`). Move to Resolved only
+after a live run shows a still room staying quiet and a dropped object
+alerting once.
+
 ## 4. Re-alarms on objects the parent already reviewed
 
 **Reported by Shaked, 2026-11-24.** Objects already marked "hazard" or "not
@@ -168,6 +204,16 @@ a hazard" alert again as if they were new. Related to the dismissal
 fingerprint check (`fingerprint_changed()`, `cv/risk_engine.py`) and the
 hazard-matching jitter fixed in item 1's attempts 5–6. The 2026-09-12 fixes
 targeted parts of this, but Shaked still sees it. Not confirmed fixed live.
+
+**2026-11-28 live test:** the confirmed hazard did NOT re-alert as new, and
+most dismissed spots stayed quiet (fingerprint change 0.00–0.10). One
+exception: dismissed entry **#18** read 40–64% "changed" in a still scene and
+re-raised twice. Which box #18 was couldn't be told from the recording, so
+the debug window now labels every entry with its `#id`, including dismissed
+ones. Next step: find #18 on screen in the next run and see why its spot
+reads as changed. Also note: most of what looked like re-alarms in that run
+were actually unreviewed spots being forgotten and re-found (item 3), now
+fixed.
 
 ## 5. Design and interface quality
 
@@ -215,6 +261,74 @@ extended session without manual intervention." Not started (`[ ]` in
 really measurable in such a run.
 
 ---
+
+## 11. Objects on the floor not proposed by the room scan
+
+**Found 2026-11-28.** Two TV remotes on the floor got no box (one only had
+its round button boxed). Offline test on a frame from the run: both were
+segmented, but dropped for being bigger than the 1%-of-frame size limit
+(0.0116 and 0.0179). Limit raised to 5% for the live scan
+(`SCAN_MAX_AREA_FRAC`). Tested on one re-scaled screen-recording frame only:
+confirm live, ideally after the floor change Shaked is planning.
+
+## 12. The "two witnesses" gate can silently lose a real object
+
+**Found 2026-11-28 by docs-agent's code audit of the same-day change set.
+Read from the code, not yet reproduced live.** The new gate (a scan spot
+must ALSO show changed pixels versus a "quiet reference" picture before it
+counts as an arrival) makes false "new object" alerts rarer. The price is
+that some failures are now permanent and silent instead of merely delayed.
+Three ways, in order of concern:
+
+1. **A missed second sighting lets the reference swallow the object.** A
+   dropped object is first seen once (a "provisional"), and the quiet
+   reference deliberately keeps the old pixels under it. But if the scan
+   misses the object on the very next scan (the segmenter flickers; this is
+   the normal behaviour the whole change was written about), the provisional
+   is thrown away (`HazardMap.apply_scan_candidates`, the
+   `self._provisional = new_provisional` line), the next quiet scan refreshes
+   the reference with the object in it (`main()`, `quiet_ref.update(...)`),
+   and from then on the object reads as "unchanged" and never arrives. With
+   no map entry there is also no proximity alert for it. The same happens if
+   the scan misses it on the very first quiet scan after it was dropped.
+   Before 2026-11-28 a missed scan only delayed the alert by one scan.
+2. **An unchanged spot that is not a forgotten one is thrown away, not
+   proposed.** Outside the first scan, a scan spot whose pixels match the
+   reference is ignored unless it matches a forgotten entry. So a real object
+   that was in the room from the start but that the segmenter missed in the
+   single first scan (`is_first_scan_cycle` is only scan #0) is never put in
+   the review queue, and with no entry there is no approach alert. A
+   fridge/oven in the same situation is treated more gently (it joins as a
+   blue first-scan entry), so the two paths disagree.
+3. **The pixel check is grayscale.** `region_change_frac` blurs and
+   compares brightness only (threshold 25 grey levels), so an object close
+   in brightness to the surface under it (white scissors on a white floor is
+   the project's own documented bad case) can read as "unchanged".
+
+**Possible directions, not decisions (ask before changing CLAUDE.md
+decision 3):** keep an un-re-sighted provisional protected for a few scans;
+file an unchanged-and-unknown spot as a blue first-scan proposal (no alert)
+instead of dropping it; log `change_frac` for every gated spot (already
+done) and read the real numbers in the next run before touching the
+threshold.
+
+**Status, same day (main session, after the audit):**
+- **1 — fixed in code.** `QuietReference.update()` no longer copies big
+  changes into the reference unless they're inside a spot the map already
+  knows. A dropped object the scan missed stays "changed" until the scan
+  proposes it. The one exception is a whole-frame lighting event
+  (`REFERENCE_GLOBAL_CHANGE_FRAC` = 0.25), where everything is absorbed; that
+  rare tradeoff is named in the code. Pinned by
+  `test_missed_sighting_still_alerts_later` and
+  `test_quiet_reference_does_not_absorb_an_unproposed_new_object`.
+- **2 — fixed in code.** An unchanged spot the map doesn't know now joins as
+  a blue first-scan entry (review queue, no alert) instead of being dropped,
+  matching `propose_named`. Pinned by
+  `test_scan_flicker_with_unchanged_pixels_never_alerts`.
+- **3 — still open.** The grayscale limit is unchanged. Comparing colour
+  too is a possible next step if a live run shows a missed white-on-white
+  object.
+- Neither fix is verified live yet.
 
 ## Resolved
 

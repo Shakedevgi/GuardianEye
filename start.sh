@@ -18,6 +18,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Print every line immediately, even when the output is piped
+# (./start.sh 2>&1 | tee run.log). Without this Python buffers piped output
+# and the ALERT lines can be lost when you stop the app (2026-11-28).
+export PYTHONUNBUFFERED=1
+
 PIN="${GUARDIANEYE_PIN:-4821}"
 CAMERA="${GUARDIANEYE_CAMERA:-Arducam}"
 UI_PORT=8551

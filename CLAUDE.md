@@ -10,9 +10,12 @@ rules handed down — they were made with the information available at the time,
 and measurement can show them to be wrong. When evidence contradicts a decision
 here, say so and propose the change; do not quietly work around it, and do not
 treat it as settled just because it is written down. What is required is only
-this: **ask Shaked and Yahli before changing it, and log the change in
-`docs/decision-log.md` in the same turn.** Changing a decision without asking is
-the problem. Questioning one is not.
+this: **before changing it, tell Shaked or Yahli the plan (what you will change
+and why) and wait for a clear go-ahead ("ok", "go", "go ahead" or similar) from
+either of them. Then log the change in `docs/decision-log.md` in the same turn.**
+Changing a decision without an explicit go-ahead is the problem. Questioning one
+is not. (Changed 2026-11-28 from "ask Shaked and Yahli", which read as needing
+both; see the decision log.)
 
 ## What this project is
 
@@ -31,8 +34,9 @@ Team: Shaked Ivgi, Yahli Mazri. Advisor: Tom Cohen.
    serves those frames as an MJPEG stream (`/video_feed`) plus a small JSON API
    (`/events`, `/risk_status`, `/clips`, `/review`, `/health` — the last two
    added at Phase 7, see `docs/decision-log.md`'s 2026-08-28 "Phase 7 kickoff"
-   entry: `/review` gives Phase 8 an API for the hazard confirm/dismiss/skip
-   flow Phase 4 always meant to move off the keyboard, `/health` distinguishes
+   entry: `/review` gives Phase 8 an API for the hazard confirm/dismiss
+   flow Phase 4 always meant to move off the keyboard (skip was removed
+   2026-11-28: a parent answers hazard / not a hazard), `/health` distinguishes
    a dark room from a dead camera loop). Flet is a *client* of FastAPI — it does
    NOT push frames through its own state system. Flet runs as both a Desktop app
    and a local Web App from the same codebase, both talking to the same FastAPI
@@ -82,7 +86,9 @@ Team: Shaked Ivgi, Yahli Mazri. Advisor: Tom Cohen.
    surfaces (floor, low table, low shelf). Comparing that list against what it
    already knows yields three facts, with no extra machinery:
    - a spot in the new list that isn't in the old one → **something arrived**
-   - a known spot missing from the new list → **something was removed**, clear it
+   - a known spot missing from the new list for long enough (~1 min if
+     unreviewed, ~5 min if the parent judged it; see "Two witnesses"
+     below) → **something was removed**, clear it
    - everything else → unchanged, stay quiet
 
    **The scan proposes; a human decides.** The detector does not need to be
@@ -101,6 +107,29 @@ Team: Shaked Ivgi, Yahli Mazri. Advisor: Tom Cohen.
    sofa texture and floor grout appear in both lists, at the same place, so they
    are never "new." Full history in `docs/phase-writeups/phase-3.md` and
    `docs/phase-4-detection-research.md`.
+
+   **Two witnesses for "something arrived"** (added 2026-11-28, approved by
+   Shaked and Yahli). In practice the scan's list is not stable: in a
+   perfectly still room it misses a spot one scan and finds it the next. So a
+   spot that is new to the list is no longer enough on its own. The pixels in
+   that spot must ALSO have changed compared to a reference picture of the
+   room taken at the last quiet moment (nobody in frame). That reference only
+   absorbs small changes (lighting drift) and spots the map already knows, so
+   a dropped object the scan missed can never be quietly absorbed. Scan flicker has
+   unchanged pixels → silence. A shadow or exposure change has changed pixels
+   but isn't an object, so the scan never proposes it → silence. A coin or
+   knife really dropped trips both → alert. This is pixel comparison used
+   only as a confirming second witness, never as a detector on its own,
+   which is how it failed before. Supporting rules: a spot the scan stops
+   seeing is remembered much longer before being forgotten (~1 min
+   unreviewed, ~5 min judged); a forgotten spot seen again unchanged is
+   restored exactly as it was (same id, same decision), silently; an
+   unchanged spot the map doesn't know joins as part of the starting state
+   (blue, review, no alert); spots
+   touching the picture edge are ignored; a named detection (fridge/oven/
+   socket) first seen mid-session in an unchanged spot joins as part of the
+   room's starting state, not as a new arrival. Evidence and constants:
+   `docs/decision-log.md`, 2026-11-28.
 
 4. **Alert behavior.** Four states an object can be in, and what each does when
    the child approaches (rewritten 2026-08-13):
@@ -227,13 +256,23 @@ skill/portfolio exercise in orchestrating multi-agent AI workflows. That
 meta-goal is itself part of what gets documented (see docs-agent below) — it is
 not a side note.
 
-- **Orchestrator** — Shaked/Yahli talking to the main Claude Code session.
-  Breaks work into tasks, delegates to the right subagent, makes final calls.
-- **cv-agent** — camera capture, YOLO (baseline + fine-tuning), hazard map,
-  proximity/risk scoring, rolling video buffer.
-- **backend-agent** — FastAPI server, MJPEG streaming, events/status/clips API,
-  SQLite schema and queries.
-- **ui-agent** — Flet desktop + web shell, wired to the FastAPI backend only.
+**Use agents where they help, not by default** (changed 2026-11-28, Shaked).
+The main session now does most implementation work itself, especially
+context-heavy debugging where a fresh agent would have to rebuild everything
+the session already knows. docs-agent keeps its full role. cv-agent,
+backend-agent and ui-agent stay available for independent, self-contained work
+but are optional. When and why an agent was or wasn't worth it is itself a
+finding for the workflow narrative.
+
+- **Orchestrator / main session** — Shaked/Yahli talking to the main Claude
+  Code session. Plans, implements, and delegates when delegation actually
+  saves effort; Shaked/Yahli make final calls.
+- **cv-agent** (optional) — camera capture, YOLO (baseline + fine-tuning),
+  hazard map, proximity/risk scoring, rolling video buffer.
+- **backend-agent** (optional) — FastAPI server, MJPEG streaming,
+  events/status/clips API, SQLite schema and queries.
+- **ui-agent** (optional) — Flet desktop + web shell, wired to the FastAPI
+  backend only.
 - **docs-agent** — full read access to the whole repo. Not just a scribe: it
   audits whether a phase's actual code matches what the phase claimed to
   deliver, teaches the phase back to the team in plain language, keeps a

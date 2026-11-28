@@ -88,8 +88,8 @@ Concretely:
 
   The human review queue (ReviewQueue below) is a live FIFO of PENDING
   entries awaiting an 'h'/'n' decision, drawn one at a time on the live feed
-  ('h' = confirm hazard, 'n' = not a hazard, 's' = skip everything currently
-  queued - new arrivals still get queued afterward). It receives new items
+  ('h' = confirm hazard, 'n' = not a hazard; there is no skip since
+  2026-11-28 - a parent answers one or the other). It receives new items
   continuously from either detector, for as long as the camera runs - there
   is no separate "setup phase" that ends (CLAUDE.md decision 3).
 
@@ -108,7 +108,7 @@ voice-clip playback (CLAUDE.md decision 6; PHASE_PLAN.md Phase 5) on top of
 everything above, unchanged. See AlertManager's docstring for the full
 design (an AlertEvent replaces the old single overwritable alert-banner
 slot, with real identity, exit-hysteresis cooldown measured against a real
-recording, and per-(person,hazard) dedup); RollingBuffer/ClipRecorder for
+recording, and per-hazard dedup); RollingBuffer/ClipRecorder for
 the JPEG-buffered, background-thread-written clip mechanism; AudioPlayer for
 the non-blocking `afplay` playback of the three pre-recorded voice clips in
 --audio-dir (default: cv/audio/hazard_detected.wav / baby_getting_close.wav
@@ -151,6 +151,7 @@ from dataclasses import dataclass, field
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import cv2
+import numpy as np
 
 # Phase 6: backend/ is a sibling of cv/, not a subpackage of it (see
 # docs/decision-log.md, 2026-08-28 Phase 6 kickoff - backend-agent owns
@@ -203,10 +204,14 @@ from measure_openvocab import load_open_vocab_model
 # measurement script itself (cv/measure_change_detection.py) is kept intact
 # as a research artifact.
 from measure_change_detection import region_change_frac
+# Same blur and grey-level step region_change_frac uses, so QuietReference's
+# "absorb small changes, keep big ones" agrees with what counts as changed.
+from measure_change_detection import BLUR_KERNEL as CHANGE_BLUR_KERNEL
+from measure_change_detection import DIFF_THRESHOLD as CHANGE_DIFF_THRESHOLD
 
 # Class-agnostic segmentation candidate generation for the periodic room
-# scan - reused from measure_segmentation.py exactly as tuned there
-# (MAX_AREA_FRAC tightened in Phase 3 Part 5, zero measured recall cost).
+# scan - reused from measure_segmentation.py as tuned there, EXCEPT the
+# largest-spot limit: see SCAN_MAX_AREA_FRAC (2026-11-28).
 # `--min-aspect-ratio` is deliberately never enabled - Phase 3 measured it
 # costing 46-50% of recall on elongated true positives (knives/scissors),
 # this project's own most safety-critical shape.
@@ -214,7 +219,6 @@ from ultralytics import FastSAM
 from measure_segmentation import (
     DEFAULT_SEG_IMGSZ,
     DEFAULT_SEG_MODEL,
-    MAX_AREA_FRAC,
     MIN_AREA_FRAC,
     MIN_EXTENT,
     PERSON_OVERLAP_THRESHOLD,
@@ -305,10 +309,12 @@ DISMISS_REAPPEAR_CHANGE_FRAC = 0.15
 # oversight.
 DISMISS_REAPPEAR_CONSECUTIVE_SCANS_REQUIRED = 2
 
-# A scan-origin spot must appear in this many CONSECUTIVE scans before it's
-# added to the map as "arrived," and a known scan-origin entry must be
-# absent from this many consecutive scans before it's cleared as "removed."
-# 2 is the smallest value that is a guard at all (1 would mean no guard).
+# Historical: a scan-origin spot must appear in this many CONSECUTIVE scans
+# before it's added to the map as "arrived". 2 is the smallest value that is
+# a guard at all. NOTE (2026-11-28): this constant no longer drives code -
+# the two-sightings rule is structural in apply_scan_candidates (provisional
+# then promoted), and removal now uses UNREVIEWED_ABSENT_SCANS_REQUIRED /
+# JUDGED_ABSENT_SCANS_REQUIRED. Kept as the documented reference value.
 # Not measured against real scan-to-scan jitter yet (no camera in this
 # session) - see the report for what that means is still unverified.
 SCAN_CONSECUTIVE_SCANS_REQUIRED = 2
@@ -342,6 +348,73 @@ SCAN_CONSECUTIVE_SCANS_REQUIRED = 2
 # than haunting an empty spot forever (which is why option A, "judged spots
 # never expire", was offered and NOT chosen - Shaked, 2026-08-30).
 JUDGED_ABSENT_SCANS_REQUIRED = 60
+
+# How many consecutive missed scans it takes to forget a spot still AWAITING
+# review (blue first-scan or orange NEW). Raised from
+# SCAN_CONSECUTIVE_SCANS_REQUIRED (2, ~10s) on 2026-11-28 after a 2-minute
+# live run of a completely still room: the blue count fell 12 -> 7 while
+# fresh "New object detected" alerts kept firing, because each spot the
+# segmenter missed twice was forgotten and then re-discovered as brand new.
+# The 2026-08-30 fix above (JUDGED_ABSENT_SCANS_REQUIRED) only protected
+# spots the parent had already ruled on. 12 scans is ~1 minute at the 5s
+# default cadence. Forgetting slowly is the safe direction: the worst case
+# is a removed object's box lingering a minute, not a hazard going quiet.
+UNREVIEWED_ABSENT_SCANS_REQUIRED = 12
+
+# --- "Two witnesses" for new-object arrivals (2026-11-28) ------------------
+#
+# Shaked's requirement: "if nothing is clearly added to the area, it won't
+# alarm." A room-scan box that isn't in the map is no longer enough on its own
+# to raise "New object detected". The PIXELS in that spot must also have
+# changed compared to a reference picture of the room taken at the last quiet
+# moment (nobody in frame). The two checks fail in different situations:
+# - The scan alone flickers: it misses a still object one scan and finds it
+#   again the next. Pixels unchanged -> silenced.
+# - Pixels alone react to shadows and exposure (why live pixel differencing
+#   was removed on 2026-08-13). A shadow isn't an object, so the scan doesn't
+#   propose it -> silenced.
+# A coin or knife really dropped on the floor trips both -> alert.
+#
+# Also used for the named detectors (fridge/oven/microwave/socket): a named
+# object first detected mid-session whose pixels didn't change was there all
+# along (YOLO only now got a confident read), so it joins the map as part of
+# the room's starting state (blue, no alert) instead of as a NEW arrival.
+#
+# Unmeasured first guess. Same scale as DISMISS_REAPPEAR_CHANGE_FRAC (the
+# fraction of pixels inside the box that changed, via region_change_frac).
+# The value is printed for every gated candidate ("[arrival] ...") so the
+# next live run shows real numbers to tune against.
+ARRIVAL_CHANGE_FRAC = 0.15
+
+# How long nobody may be tracked before the frame counts as "quiet" and can
+# become the new reference picture. Longer than PERSON_STALE_SECONDS (1.0s)
+# so a person YOLO missed for a frame or two never gets baked into the
+# reference.
+QUIET_SECONDS_REQUIRED = 3.0
+
+# If at least this fraction of the whole frame changed by a big step since
+# the last reference, QuietReference treats it as a lighting event (lamp,
+# sun) and absorbs everything, instead of keeping the old pixels as "maybe an
+# object". Unmeasured first guess.
+REFERENCE_GLOBAL_CHANGE_FRAC = 0.25
+
+# Scan candidates whose box comes within this fraction of the frame size of
+# any picture edge are ignored (2026-11-28). An object cut off by the frame
+# border is segmented differently every scan, and the live run showed those
+# spots flickering in and out the most. Named detections are not affected.
+SCAN_EDGE_MARGIN_FRAC = 0.01
+
+# The live room scan's largest allowed spot, as a fraction of the frame
+# (2026-11-28). measure_segmentation.py's MAX_AREA_FRAC (0.01) was tightened
+# from 0.05 on 2026-08-12 to cut how many boxes a parent had to review, at a
+# different camera distance. In the 2026-11-28 live run, with the camera low
+# and close to the floor, both TV remotes on the floor WERE segmented but
+# dropped for being too big: 0.0116 and 0.0179 of the frame (measured offline
+# on a frame from that run's recording). The shape wasn't the problem: the
+# diagonal remote's extent was 0.43, above MIN_EXTENT 0.35. Back to the
+# original 0.05. The cost is more blue boxes at startup; with the two-witness
+# gate, those can no longer turn into false "new object" alerts.
+SCAN_MAX_AREA_FRAC = 0.05
 
 # If tracked people cover more than this fraction of the frame when a scan
 # is due, the scan is deferred to the next cadence tick instead of run this
@@ -464,7 +537,7 @@ PENDING_ARRIVED_BOX_COLOR = (0, 140, 255)  # orange - awaiting review, but
 # confirmed hazard ("unreviewed means unknown, and unknown is dangerous").
 # The entry currently sitting at the front of the review queue (about to be
 # judged) also gets a white outline on top of its state color, so "this box
-# is the one awaiting your h/n/s keypress right now" is never confused with
+# is the one awaiting your h/n keypress right now" is never confused with
 # "this box is just pending in general."
 REVIEW_CANDIDATE_OUTLINE_COLOR = (255, 255, 255)  # white (BGR)
 ZONE_COLORS = {
@@ -486,7 +559,8 @@ ALERT_BANNER_SECONDS = 4.0
 # AlertManager below for the replacement.
 #
 # ALERT_HOLD_SECONDS is exit hysteresis, not entry debounce: a proximity
-# event stays open (no re-alert, no re-clip) until the (person, hazard) pair
+# event stays open (no re-alert, no re-clip) until the hazard (keyed per
+# hazard since 2026-11-28, was per (person, hazard) pair)
 # has gone unseen in a scored zone for this long. Measured directly against
 # the 2026-08-22 unreviewed-approach recording
 # (cv/captures/Screen Recording 2026-08-22 at 13.34.16.mov): one continuous
@@ -507,7 +581,7 @@ ALERT_HOLD_SECONDS = 2.0
 # and every single re-raise fired its own independent, unthrottled
 # new-object alert; (2) that burst landed in the same few seconds as a real
 # proximity escalation into RED. ALERT_HOLD_SECONDS above already prevents
-# ONE (person, hazard) pair from re-alerting on its own flicker; nothing
+# ONE hazard's event from re-alerting on its own flicker; nothing
 # previously stopped DIFFERENT signals - or repeated new-object pulses for
 # a single re-raising hazard, which have no per-pair hysteresis at all -
 # from all voicing independently. See AlertArbiter: this does not change
@@ -714,6 +788,21 @@ def dedupe_candidates(candidates: list, iou_threshold: float = SCAN_DUPLICATE_IO
     return kept
 
 
+def _fmt_bbox(bbox) -> str:
+    """Short, log-friendly bbox text, e.g. '(812,640)-(860,701)'."""
+    x1, y1, x2, y2 = (int(round(v)) for v in bbox)
+    return f"({x1},{y1})-({x2},{y2})"
+
+
+def touches_frame_edge(bbox, frame_width: int, frame_height: int,
+                       margin_frac: float = SCAN_EDGE_MARGIN_FRAC) -> bool:
+    """True if `bbox` comes within margin_frac of the frame size of any
+    picture edge - see SCAN_EDGE_MARGIN_FRAC."""
+    x1, y1, x2, y2 = bbox
+    mx, my = frame_width * margin_frac, frame_height * margin_frac
+    return x1 <= mx or y1 <= my or x2 >= frame_width - mx or y2 >= frame_height - my
+
+
 def crop_bbox(frame, bbox):
     """Clamp `bbox` to `frame`'s bounds and return the cropped region (a
     copy, so it survives after `frame` itself is overwritten next
@@ -809,7 +898,8 @@ class HazardEntry:
     hits: int = 1
     # Only meaningful for origin == HAZARD_ORIGIN_SCAN: consecutive periodic
     # scans this entry went unmatched. Reset to 0 on every match, entry is
-    # removed once this reaches SCAN_CONSECUTIVE_SCANS_REQUIRED.
+    # removed once this reaches UNREVIEWED_ABSENT_SCANS_REQUIRED or
+    # JUDGED_ABSENT_SCANS_REQUIRED, depending on whether a parent judged it.
     absent_scans: int = 0
     # Only set once state == HAZARD_STATE_DISMISSED (see HazardMap.dismiss):
     # a small crop of the frame at the moment of dismissal, compared against
@@ -865,6 +955,10 @@ class ScanDiffResult:
     arrived: list = field(default_factory=list)
     reraised: list = field(default_factory=list)
     removed: list = field(default_factory=list)
+    # 2026-11-28: entries forgotten earlier (missed too many scans) and seen
+    # again in an UNCHANGED spot - put back exactly as they were (same id,
+    # same state), silently. Pending ones go back on the review queue.
+    restored: list = field(default_factory=list)
 
 
 # Shaked, 2026-09-12, second pass the same day: "hazard detected" was STILL
@@ -913,6 +1007,99 @@ def person_occludes(box: tuple, person_boxes) -> bool:
     return False
 
 
+class QuietReference:
+    """The second witness for new-object arrivals (see ARRIVAL_CHANGE_FRAC):
+    a picture of the room taken at the last quiet moment, and a question
+    asked of it: did this spot's pixels actually change since then?
+
+    In memory only, like HazardMap - a new session starts with no reference,
+    per CLAUDE.md decision 3's "no persistence between sessions".
+
+    The reference must never silently absorb an object nobody has decided
+    on yet - otherwise a coin could be copied into the "normal room" picture,
+    then read as unchanged and never alert. The first version only protected
+    candidates seen exactly once, which docs-agent's audit (2026-11-28)
+    showed wasn't enough: if the scan missed the coin on the wrong scan, the
+    next refresh absorbed it for good. So `update()` is conservative by
+    construction:
+      - Pixels that changed only a little (below DIFF_THRESHOLD, the same
+        grey-level step region_change_frac counts as "changed") are
+        absorbed. That's slow lighting drift, and absorbing it every refresh
+        keeps it from ever adding up.
+      - Pixels that changed a lot are KEPT OLD, unless they sit inside a
+        spot the map already knows (`known_bboxes`), which is accounted for.
+        A dropped object the scan hasn't proposed yet therefore stays
+        "changed" until the scan sees it and it goes through the normal
+        arrival path.
+      - If a large part of the whole frame changed at once
+        (REFERENCE_GLOBAL_CHANGE_FRAC - a lamp switched on, the sun coming
+        out), it's a lighting event, not an object, and everything is
+        absorbed. This is the one case where an unproposed object could be
+        absorbed alongside the lighting change: a deliberate, rare
+        tradeoff against permanent false alarms after every light switch.
+      - `protected_bboxes` (candidates seen once, waiting for their second
+        sighting) always keep the old pixels, even in a lighting event.
+    The failure mode left is the safe one: a big change the scan never
+    proposes (say, a moved chair) stays "changed", so scan flicker on it can
+    still alert - the old behaviour, not a silent miss.
+    """
+
+    def __init__(self):
+        self.frame = None
+
+    def has_reference(self) -> bool:
+        return self.frame is not None
+
+    @staticmethod
+    def _gray(image):
+        return cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), CHANGE_BLUR_KERNEL, 0)
+
+    @staticmethod
+    def _clip(bbox, width, height):
+        x1, y1, x2, y2 = (int(round(v)) for v in bbox)
+        return max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+
+    def update(self, frame, known_bboxes=(), protected_bboxes=()) -> None:
+        old = self.frame
+        if old is None or old.shape != frame.shape:
+            self.frame = frame.copy()
+            return
+        height, width = frame.shape[:2]
+        big_change = cv2.absdiff(self._gray(old), self._gray(frame)) >= CHANGE_DIFF_THRESHOLD
+        if big_change.mean() >= REFERENCE_GLOBAL_CHANGE_FRAC:
+            new_reference = frame.copy()
+        else:
+            new_reference = np.where(big_change[..., None], old, frame)
+            for bbox in known_bboxes:
+                x1, y1, x2, y2 = self._clip(bbox, width, height)
+                if x2 > x1 and y2 > y1:
+                    new_reference[y1:y2, x1:x2] = frame[y1:y2, x1:x2]
+        for bbox in protected_bboxes:
+            x1, y1, x2, y2 = self._clip(bbox, width, height)
+            if x2 > x1 and y2 > y1:
+                new_reference[y1:y2, x1:x2] = old[y1:y2, x1:x2]
+        self.frame = new_reference
+
+    def change_frac(self, frame, bbox):
+        """Fraction of pixels inside `bbox` that changed versus the reference,
+        or None if there is no usable reference yet."""
+        if self.frame is None or self.frame.shape != frame.shape:
+            return None
+        return region_change_frac(self.frame, frame, bbox)
+
+    def changed(self, frame, bbox, label: str = None) -> bool:
+        """True if the spot changed (or if there's no reference to judge by -
+        err toward alerting, which is the behaviour before this existed)."""
+        frac = self.change_frac(frame, bbox)
+        if frac is None:
+            if label is not None:
+                print(f"  [arrival] {label}: no quiet reference yet - treating as changed")
+            return True
+        if label is not None:
+            print(f"  [arrival] {label}: change_frac={frac:.3f} (threshold={ARRIVAL_CHANGE_FRAC})")
+        return frac >= ARRIVAL_CHANGE_FRAC
+
+
 class HazardMap:
     """Layer A per CLAUDE.md decision 3: in-memory only, empty at
     construction, never written to or read from disk - a fresh HazardMap()
@@ -920,10 +1107,23 @@ class HazardMap:
     camera angle/room/lighting match a previous one.
     """
 
+    # Cap on how many forgotten entries are kept for possible restoring.
+    FORGOTTEN_MAX = 200
+
     def __init__(self):
         self.entries: list[HazardEntry] = []
         self._next_id = 1
         self._provisional: list[_Provisional] = []
+        # Entries removed for missing too many scans, kept (in memory, this
+        # session only) so that if the same spot shows up again UNCHANGED it
+        # is restored as it was instead of arriving as brand new. See
+        # apply_scan_candidates step 4.
+        self._forgotten: list[HazardEntry] = []
+
+    def provisional_bboxes(self) -> list:
+        """Candidates seen once and waiting for a second sighting - the
+        regions QuietReference.update() must not overwrite yet."""
+        return [p.bbox for p in self._provisional]
 
     def get(self, entry_id: int):
         for entry in self.entries:
@@ -955,7 +1155,8 @@ class HazardMap:
         )
 
     def propose_named(
-        self, bbox, label: str, frame_diagonal: float, is_first_scan: bool
+        self, bbox, label: str, frame_diagonal: float, is_first_scan: bool,
+        frame=None, quiet_ref: "QuietReference" = None,
     ) -> tuple[HazardEntry, bool]:
         """The per-frame/named-class and wall-socket detectors' single entry
         point. Matches against existing NAMED-origin entries sharing `label`
@@ -991,6 +1192,15 @@ class HazardMap:
             match.last_seen = time.monotonic()
             match.hits += 1
             return match, False
+        # Two witnesses (2026-11-28): a named object first detected
+        # mid-session in a spot whose pixels haven't changed since the last
+        # quiet moment was there all along - YOLO only now got a confident
+        # read on it (live: a wooden cabinet intermittently read as
+        # "refrigerator" kept alerting as NEW). Treat it as part of the
+        # room's starting state: blue, review queue, no alert.
+        if not is_first_scan and quiet_ref is not None and frame is not None:
+            if not quiet_ref.changed(frame, bbox, label=f"named '{label}'"):
+                is_first_scan = True
         entry = self._new_entry(label, bbox, HAZARD_ORIGIN_NAMED, is_first_scan)
         return entry, True
 
@@ -1018,7 +1228,7 @@ class HazardMap:
 
     def apply_scan_candidates(
         self, raw_candidates: list, frame, frame_diagonal: float, is_first_scan_cycle: bool,
-        person_boxes: tuple = (),
+        person_boxes: tuple = (), quiet_ref: "QuietReference" = None,
     ) -> ScanDiffResult:
         """The periodic room scan's entire "detect new"/"detect removed"
         mechanism (CLAUDE.md decision 3), run once per scan cadence tick.
@@ -1049,12 +1259,22 @@ class HazardMap:
              absence counter bumped - UNLESS a person is currently standing
              on/near its own location (see person_boxes above), in which
              case this cycle counts as no evidence at all for that entry,
-             not absence. Once the counter reaches
-             SCAN_CONSECUTIVE_SCANS_REQUIRED, the entry is removed.
+             not absence. Once the counter reaches the entry's threshold
+             (JUDGED_ABSENT_SCANS_REQUIRED if the parent ruled on it,
+             UNREVIEWED_ABSENT_SCANS_REQUIRED otherwise), the entry is
+             removed - and kept in a "forgotten" list for step 4.
           4. Every candidate NOT matched to a known entry is checked against
              last cycle's provisional (seen-once) list. A second consecutive
              sighting promotes it to a real PENDING entry ("arrived");
              anything else becomes this cycle's new provisional list.
+             With `quiet_ref` given (2026-11-28, "two witnesses"), outside
+             the first scan cycle a candidate only takes that path if its
+             pixels changed since the last quiet moment. An UNCHANGED
+             candidate never arrives: if it matches a forgotten entry, that
+             entry is restored as it was (`restored`); otherwise it's scan
+             flicker and is ignored. Spots provisional from the first scan
+             cycle are promoted without this check - they ARE the room's
+             starting state.
         """
         candidates = dedupe_candidates(raw_candidates)
         scan_entries = [e for e in self.entries if e.origin == HAZARD_ORIGIN_SCAN]
@@ -1166,16 +1386,23 @@ class HazardMap:
             # absence budget than one still awaiting review - see
             # JUDGED_ABSENT_SCANS_REQUIRED for the live failure this fixes.
             judged = entry.state in (HAZARD_STATE_CONFIRMED, HAZARD_STATE_DISMISSED)
-            threshold = JUDGED_ABSENT_SCANS_REQUIRED if judged else SCAN_CONSECUTIVE_SCANS_REQUIRED
+            threshold = JUDGED_ABSENT_SCANS_REQUIRED if judged else UNREVIEWED_ABSENT_SCANS_REQUIRED
             if entry.absent_scans >= threshold:
                 removed.append(entry)
         if removed:
             removed_ids = {e.id for e in removed}
             self.entries = [e for e in self.entries if e.id not in removed_ids]
+            for entry in removed:
+                entry.absent_scans = 0
+                entry.changed_scans = 0
+            self._forgotten.extend(removed)
+            self._forgotten = self._forgotten[-self.FORGOTTEN_MAX:]
 
         arrived: list[HazardEntry] = []
+        restored: list[HazardEntry] = []
         remaining_provisional = list(self._provisional)
         new_provisional: list[_Provisional] = []
+        gate = quiet_ref is not None and not is_first_scan_cycle
         for candidate in unmatched_candidates:
             match = find_match(
                 candidate, remaining_provisional, frame_diagonal,
@@ -1183,13 +1410,43 @@ class HazardMap:
             )
             if match is not None:
                 remaining_provisional = [p for p in remaining_provisional if p is not match]
+            if gate and not (match is not None and match.is_first_scan):
+                if not quiet_ref.changed(frame, candidate, label=f"scan spot at {_fmt_bbox(candidate)}"):
+                    # Nothing was added here. Either a spot we forgot coming
+                    # back (restore it as it was), or something that was in
+                    # the room all along that the scan hadn't proposed
+                    # before - which joins as part of the room's starting
+                    # state (blue: review queue, no alert), the same way
+                    # propose_named treats it. Never a NEW arrival on its
+                    # own. (Dropping it outright, the first version, would
+                    # have hidden a real object from review entirely -
+                    # docs-agent audit, 2026-11-28.)
+                    old = find_match(
+                        candidate, self._forgotten, frame_diagonal,
+                        HAZARD_MATCH_IOU_THRESHOLD, HAZARD_MATCH_CENTER_DIST_FRAC,
+                    )
+                    if old is not None:
+                        self._forgotten = [e for e in self._forgotten if e is not old]
+                        old.bbox = candidate
+                        old.last_seen = time.monotonic()
+                        old.absent_scans = 0
+                        self.entries.append(old)
+                        restored.append(old)
+                        continue
+                    if match is None:
+                        new_provisional.append(_Provisional(bbox=candidate, is_first_scan=True))
+                        continue
+                    # match is a provisional that read CHANGED last scan:
+                    # either sighting reading changed is enough - err toward
+                    # alerting, fall through to a normal NEW arrival.
+            if match is not None:
                 entry = self._new_entry(SCAN_HAZARD_LABEL, candidate, HAZARD_ORIGIN_SCAN, match.is_first_scan)
                 arrived.append(entry)
             else:
                 new_provisional.append(_Provisional(bbox=candidate, is_first_scan=is_first_scan_cycle))
         self._provisional = new_provisional
 
-        return ScanDiffResult(arrived=arrived, reraised=reraised, removed=removed)
+        return ScanDiffResult(arrived=arrived, reraised=reraised, removed=removed, restored=restored)
 
 
 def hazard_alerts_on_approach(entry: HazardEntry) -> bool:
@@ -1236,11 +1493,12 @@ class ReviewQueue:
         """The queue's actual membership, in FIFO order, as a plain list.
 
         Added in Phase 7 for /risk_status -> /review. It matters that this is
-        the real queue rather than something a client can re-derive: after
-        's' (skip_remaining) the queue is EMPTY while the underlying entries
-        are all still PENDING, so "every pending hazard" and "the review
-        queue" are different sets, and a client reconstructing one from the
-        other would show a parent items they cannot actually act on. Order
+        the real queue rather than something a client can re-derive: the
+        queue and "every pending hazard" can differ (a pending entry the scan
+        forgot and later restored is re-enqueued at the back, not in its old
+        place), and a client reconstructing one from the other could show a
+        parent items in the wrong order. (Skip, which used to empty the queue
+        outright, was removed 2026-11-28.) Order
         matters for the same reason - the queue is strictly FIFO (only
         current_id() is decidable), so an id-sorted approximation would name
         the wrong "next up".
@@ -1251,15 +1509,6 @@ class ReviewQueue:
         """'h'/'n' - the current item has been decided, move to the next."""
         if self._ids:
             self._ids.popleft()
-
-    def skip_remaining(self) -> None:
-        """'s' - clear everything currently queued. The underlying
-        HazardEntry objects are untouched (still PENDING, still alert-
-        eligible per hazard_alerts_on_approach if they arrived after the
-        first scan) - only their place in the review queue is dropped.
-        Future arrivals still enqueue normally afterward.
-        """
-        self._ids.clear()
 
     def discard(self, entry_id: int) -> None:
         """Remove one specific id from wherever it sits in the queue - used
@@ -1286,10 +1535,14 @@ def generate_scan_candidates(frame, seg_model, person_boxes, imgsz: int, device:
     segments = segment_frame(seg_model, frame, imgsz, device)
     person_dicts = [{"x1": b[0], "y1": b[1], "x2": b[2], "y2": b[3]} for b in person_boxes]
     filtered = seg_apply_filter(
-        segments, person_dicts, MIN_AREA_FRAC, MAX_AREA_FRAC, PERSON_OVERLAP_THRESHOLD,
+        segments, person_dicts, MIN_AREA_FRAC, SCAN_MAX_AREA_FRAC, PERSON_OVERLAP_THRESHOLD,
         MIN_EXTENT, y_containment_frac=None, min_aspect_ratio=None,
     )
-    return [(seg["x1"], seg["y1"], seg["x2"], seg["y2"]) for seg in filtered]
+    height, width = frame.shape[:2]
+    boxes = [(seg["x1"], seg["y1"], seg["x2"], seg["y2"]) for seg in filtered]
+    # 2026-11-28: drop spots cut off by the picture edge - see
+    # SCAN_EDGE_MARGIN_FRAC.
+    return [b for b in boxes if not touches_frame_edge(b, width, height)]
 
 
 # --- Layer B: person tracking + proximity scoring ---------------------------
@@ -1394,7 +1647,8 @@ class AlertEvent:
     survives across frames - the replacement for the pre-Phase-5 single
     overwritable alert_text/alert_until slot. Two kinds share this shape:
 
-      PROXIMITY  - a (person, hazard) pair sitting in a scored zone.
+      PROXIMITY  - someone near a hazard, in a scored zone (one event per
+                   hazard since 2026-11-28).
         Opened the first time a pair enters yellow/orange/red, held open by
         ALERT_HOLD_SECONDS of hysteresis (see AlertManager.update_proximity),
         closed after that long unseen. `person_id`/`peak_zone` are
@@ -1452,7 +1706,7 @@ class AlertManager:
     """
 
     def __init__(self):
-        self._proximity_events: dict[tuple, AlertEvent] = {}
+        self._proximity_events: dict[int, AlertEvent] = {}  # keyed by hazard id (2026-11-28)
         self._next_id = 1
         self._last_clip_time = float("-inf")
 
@@ -1478,10 +1732,23 @@ class AlertManager:
         """
         signals: list[AlertSignal] = []
 
+        # 2026-11-28: one event per HAZARD, not per (person, hazard) pair.
+        # PersonTracker renumbers the same physical person often (live: one
+        # walk-in went #1 -> #2 -> #3 -> #6), and every new number used to
+        # open a brand-new event and a fresh alert. For a home monitor the
+        # question is "is someone near THIS hazard", so the event follows the
+        # hazard; if several people are near it, the closest zone wins and
+        # the event records the most recent person id.
+        per_hazard: dict[int, tuple] = {}
         for person_id, (hazard, _smoothed, zone) in per_person.items():
             if zone == RISK_ZONE_NONE:
                 continue
-            key = (person_id, hazard.id)
+            best = per_hazard.get(hazard.id)
+            if best is None or zone_rank(zone) > zone_rank(best[2]):
+                per_hazard[hazard.id] = (person_id, hazard, zone)
+
+        for person_id, hazard, zone in per_hazard.values():
+            key = hazard.id
             event = self._proximity_events.get(key)
             if event is None:
                 event = AlertEvent(
@@ -1496,6 +1763,7 @@ class AlertManager:
                 event.hazard_bbox = hazard.bbox
                 event.last_seen_at = now
                 event.zone = zone
+                event.person_id = person_id
                 if zone_rank(zone) > zone_rank(event.peak_zone):
                     event.peak_zone = zone
                     signals.append(AlertSignal(event=event, kind="escalated"))
@@ -1604,7 +1872,7 @@ def alert_priority(signal: AlertSignal) -> int:
 
 class AlertArbiter:
     """Global pacing gate in front of the actual voice/banner output -
-    AlertManager still decides WHETHER a (person, hazard) pair's state
+    AlertManager still decides WHETHER a hazard's proximity state
     genuinely changed (opened/escalated/closed, with its own per-pair
     hysteresis); this decides whether THIS PARTICULAR MOMENT is when the
     parent should actually be interrupted about it. See
@@ -2241,7 +2509,7 @@ def draw_hazard_box(image, entry: HazardEntry, is_review_candidate: bool) -> Non
     color = hazard_box_color(entry)
     cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
     if is_review_candidate:
-        # An extra white outline so "this is the one awaiting your h/n/s
+        # An extra white outline so "this is the one awaiting your h/n
         # keypress right now" is unmistakable from any other pending box.
         # Drawn with a dark halo first (same two-pass technique draw_label
         # already uses for text) - a bare 1px white line with nothing behind
@@ -2264,6 +2532,30 @@ def draw_hazard_box(image, entry: HazardEntry, is_review_candidate: bool) -> Non
     draw_label(image, f"[{hazard_state_tag(entry)}] {entry.label}", (x1, label_y), color)
 
 
+DEBUG_ID_COLOR = (255, 255, 255)  # white (BGR)
+
+
+def draw_debug_ids(image, hazard_map: "HazardMap") -> None:
+    """LOCAL debug window only (2026-11-28): label every hazard-map entry
+    with its internal id ("#18"), the number the terminal log uses, so a log
+    line can be matched to a box. Dismissed entries aren't drawn on the
+    served frame at all, so here they get a thin grey outline too - they're
+    exactly the ones whose re-raises need diagnosing. Never called on the
+    served /video_feed frame (CLAUDE.md decision 1: diagnostics stay off the
+    served picture).
+    """
+    frame_height = image.shape[0]
+    for entry in hazard_map.entries:
+        x1, y1, x2, y2 = (int(round(v)) for v in entry.bbox)
+        if entry.state == HAZARD_STATE_DISMISSED:
+            cv2.rectangle(image, (x1, y1), (x2, y2), HAZARD_STATE_BOX_COLOR[HAZARD_STATE_DISMISSED], 1)
+            text = f"#{entry.id} dismissed"
+        else:
+            text = f"#{entry.id}"
+        y = min(frame_height - 4, y2 + 16)
+        draw_label(image, text, (x1, y), DEBUG_ID_COLOR)
+
+
 def draw_person_box(image, person: PersonEntry) -> None:
     x1, y1, x2, y2 = (int(round(v)) for v in person.bbox)
     frame_height = image.shape[0]
@@ -2284,7 +2576,7 @@ def review_candidate_label(position: int, total: int) -> str:
     (the queue is live and can grow while a decision is pending, so this is
     NOT a fixed "N of a startup batch" count).
     """
-    return f"REVIEW {position}/{total} - h=hazard n=not s=skip queued"
+    return f"REVIEW {position}/{total} - h=hazard n=not a hazard"
 
 
 def hazard_counts(hazard_map: HazardMap) -> dict:
@@ -2495,7 +2787,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Phase 4: live risk overlay - a per-frame YOLO pass plus a "
         "periodic class-agnostic room scan propose hazard candidates; a human "
-        "confirms/dismisses them ('h'/'n'/'s'); Layer B scores child proximity "
+        "confirms/dismisses them ('h'/'n'); Layer B scores child proximity "
         "against confirmed hazards and unreviewed new arrivals."
     )
     parser.add_argument("--index", type=int, default=None, help=f"OpenCV camera device index (default: {DEFAULT_CAMERA_INDEX} if neither --index nor --name is given). Ignored if --name is also given.")
@@ -2552,7 +2844,7 @@ def main() -> None:
     # means a plain `python risk_engine.py` run behaves EXACTLY as it did
     # before Phase 7 - no server thread started, no fastapi/uvicorn import
     # attempted (see the guarded import below), same cv2.imshow debug window
-    # and h/n/s keys as always. This flag is the only thing that turns any
+    # and h/n keys as always. This flag is the only thing that turns any
     # of that on.
     parser.add_argument(
         "--serve", action="store_true", default=False,
@@ -2676,6 +2968,10 @@ def main() -> None:
     review_queue = ReviewQueue()
     person_tracker = PersonTracker()
     rolling_windows: dict[tuple[int, int], deque] = defaultdict(lambda: deque(maxlen=ROLLING_WINDOW_SIZE))
+    # Two witnesses (2026-11-28): the last-quiet-moment picture of the room,
+    # and when a person was last tracked (None = never yet this session).
+    quiet_ref = QuietReference()
+    last_person_seen_at = None
 
     # Phase 6 (backend-agent): event/clip persistence - see
     # backend/persistence.py's module docstring and
@@ -2747,7 +3043,7 @@ def main() -> None:
 
     def enqueue_and_maybe_alert(entry: HazardEntry, alert_reason: str) -> None:
         # Still goes on the review queue either way - a real parent can
-        # glance at it and dismiss/skip in one tap either way (decision 3/4).
+        # glance at it and dismiss it in one tap either way (decision 3/4).
         # Only the ALERT is gated below - see
         # new_object_alert_suppressed_by_person's docstring for why.
         review_queue.enqueue(entry.id)
@@ -2765,7 +3061,7 @@ def main() -> None:
     # crop, instead of silently no-op'ing until the next successful read.
     last_valid_frame = first_frame
 
-    # Phase 7: the review-queue actions ('h'/'n'/'s') factored into their own
+    # Phase 7: the review-queue actions ('h'/'n') factored into their own
     # functions, so the local keyboard handler below and the HTTP command
     # queue (Phase 7's `commands.drain(handlers)`) call the EXACT same code
     # rather than two copies that could drift apart. This was already true
@@ -2813,16 +3109,6 @@ def main() -> None:
         print(f"Dismissed entry #{entry_id} (not a hazard).")
         return {"ok": True, "entry_id": entry_id, "action": "dismiss"}
 
-    def handle_skip(entry_id=None) -> dict:
-        # 's' clears the whole queue, not one entry - entry_id is accepted
-        # (and ignored) only so this fits the same callable(entry_id) -> dict
-        # shape as the other two handlers for commands.drain()'s dispatch.
-        skipped = len(review_queue)
-        if skipped > 0:
-            print(f"Skipping {skipped} currently-queued candidate(s).")
-        review_queue.skip_remaining()
-        return {"ok": True, "skipped": skipped, "action": "skip"}
-
     cv2.imshow(WINDOW_NAME, prepare_for_display(first_frame))
     cv2.waitKey(1)
 
@@ -2864,9 +3150,17 @@ def main() -> None:
                 # still feeds score_frame/proximity below, unchanged.
                 live_persons = person_tracker.update(person_boxes, frame_diagonal)
                 occlusion_person_boxes = tuple(e.bbox for e in person_tracker.entries)
+                if person_tracker.entries:
+                    last_person_seen_at = now
+                room_is_quiet = not person_tracker.entries and (
+                    last_person_seen_at is None or now - last_person_seen_at >= QUIET_SECONDS_REQUIRED
+                )
 
                 for label, bbox in hazard_detections:
-                    entry, created = hazard_map.propose_named(bbox, label, frame_diagonal, is_first_scan=not first_scan_done)
+                    entry, created = hazard_map.propose_named(
+                        bbox, label, frame_diagonal, is_first_scan=not first_scan_done,
+                        frame=frame, quiet_ref=quiet_ref,
+                    )
                     if created:
                         enqueue_and_maybe_alert(entry, "named detection")
 
@@ -2876,7 +3170,10 @@ def main() -> None:
                     if socket_boxes is not None:
                         for box in socket_boxes:
                             bbox = tuple(float(v) for v in box.xyxy[0])
-                            entry, created = hazard_map.propose_named(bbox, SOCKET_HAZARD_LABEL, frame_diagonal, is_first_scan=not first_scan_done)
+                            entry, created = hazard_map.propose_named(
+                                bbox, SOCKET_HAZARD_LABEL, frame_diagonal, is_first_scan=not first_scan_done,
+                                frame=frame, quiet_ref=quiet_ref,
+                            )
                             if created:
                                 enqueue_and_maybe_alert(entry, "wall socket")
                     last_socket_scan_time = now
@@ -2894,7 +3191,7 @@ def main() -> None:
                         raw_candidates = generate_scan_candidates(frame, scan_model, occlusion_person_boxes, args.scan_imgsz, device)
                         diff = hazard_map.apply_scan_candidates(
                             raw_candidates, frame, frame_diagonal, is_first_scan_cycle=(room_scan_index == 0),
-                            person_boxes=occlusion_person_boxes,
+                            person_boxes=occlusion_person_boxes, quiet_ref=quiet_ref,
                         )
                         for entry in diff.arrived:
                             enqueue_and_maybe_alert(entry, "room scan")
@@ -2902,6 +3199,20 @@ def main() -> None:
                             enqueue_and_maybe_alert(entry, "spot changed since dismissal")
                         for entry in diff.removed:
                             review_queue.discard(entry.id)
+                        for entry in diff.restored:
+                            # Back exactly as it was, silently - no alert.
+                            if entry.state == HAZARD_STATE_PENDING and entry.id not in review_queue.ids():
+                                review_queue.enqueue(entry.id)
+                        # Refresh the quiet reference AFTER comparing against
+                        # it: big changes are only absorbed inside spots the
+                        # map knows, never under still-unconfirmed candidates
+                        # (see QuietReference).
+                        if room_is_quiet:
+                            quiet_ref.update(
+                                frame,
+                                known_bboxes=[e.bbox for e in hazard_map.entries],
+                                protected_bboxes=hazard_map.provisional_bboxes(),
+                            )
                         room_scan_index += 1
                         if room_scan_index == 1:
                             first_scan_done = True
@@ -3052,6 +3363,7 @@ def main() -> None:
                 draw_overlay_line(annotated, f"FPS: {smoothed_fps:.1f}", 1)
                 draw_overlay_line(annotated, f"{args.model}  imgsz={args.imgsz}  conf={args.conf}  {device}", 2)
                 draw_risk_readout(annotated, frame_risk, hazard_map, review_queue)
+                draw_debug_ids(annotated, hazard_map)
 
                 if review_candidate_id is not None:
                     candidate_entry = hazard_map.get(review_candidate_id)
@@ -3082,12 +3394,10 @@ def main() -> None:
                 entry_id = review_queue.current_id()
                 if entry_id is not None:
                     handle_dismiss(entry_id)
-            elif key == ord("s"):
-                handle_skip()
 
-            # Phase 7: drain any confirm/dismiss/skip commands a client sent
+            # Phase 7: drain any confirm/dismiss commands a client sent
             # over HTTP since the last frame - dispatched to the EXACT same
-            # handle_confirm/handle_dismiss/handle_skip functions the h/n/s
+            # handle_confirm/handle_dismiss functions the h/n
             # keys above just called, so the two entry points can never
             # decide the same id two different ways. This runs on the main
             # loop thread (same thread that owns hazard_map/review_queue) by
@@ -3098,7 +3408,6 @@ def main() -> None:
                 commands.drain({
                     "confirm": handle_confirm,
                     "dismiss": handle_dismiss,
-                    "skip": handle_skip,
                 })
 
             if key == ord("q"):

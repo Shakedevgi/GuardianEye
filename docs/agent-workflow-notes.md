@@ -1281,3 +1281,58 @@ than one that shows both.
   adversarial rather than just procedural, but it's worth building the
   expectation that *any* actor's claims get checked, including the one
   issuing the task.
+
+---
+
+## Entry 11 — 2026-11-28: the first session built without cv/backend/ui agents, and Shaked making them optional
+
+**Date gap worth naming.** Entries 1 to 10 cover August 2026. Between them
+and this entry the project went through Phase 8 and a long alert-hardening
+effort (see `docs/phase-writeups/session-2026-09-11-ui-and-alert-hardening.md`
+and `docs/decision-log.md`); this entry resumes the narrative at the point
+where the team structure itself changed.
+
+### What changed
+
+The main session implemented the "still room" alert fixes itself, across
+`cv/`, `backend/` and `ui/`, after Shaked and Yahli approved a written plan.
+docs-agent was used only afterwards, as an independent reviewer. Shaked then
+made cv-agent, backend-agent and ui-agent optional in `CLAUDE.md`, kept
+docs-agent in full, and changed the rule for amending a CLAUDE.md decision
+from "ask Shaked and Yahli" (read as needing both) to "tell either of them
+the plan and wait for a clear go-ahead".
+
+### Why it was a reasonable call, and what the evidence is
+
+The task was a debugging trail (video read second by second against an
+on-screen counter, then a log, then an offline segmentation test), not a set
+of separable pieces. The context lived in one conversation, so handing it to
+an agent meant rebuilding it from a briefing, and this project's own record
+(Entries 9 and 10) shows briefings are where stale claims get carried
+forward. Phase 7's parallel run worked because the interface was pinned
+beforehand; this change had no interface to pin.
+
+### What the review found, and what that says about the one agent that stayed
+
+The audit found one real weakness in the author's own reasoning (a missed
+second sighting lets the "quiet reference" absorb a real object permanently)
+and one undisclosed cost (a real object missed by the single first scan is
+silently never proposed). Neither contradicts the decision-log entry's
+sentences; both come from asking "what happens when the evidence the gate
+relies on is missing?", a question the author had no reason to ask because
+the author was solving a different failure. This is the pattern Entries 9
+and 10 already recorded: the author checks what they thought of, the reviewer
+checks what they didn't. Of the four agents, this is the one with the most
+consistent evidence of paying for itself.
+
+### What I'd tell another student team
+
+- Don't use agents by default. Use them when the task is self-contained or
+  has an interface you can pin in advance. Keep them off a debugging trail
+  that only one session understands.
+- Keep one independent reviewer even when everything else collapses into a
+  single session, and hand it the claims to verify, not just the diff.
+- When a team loosens its own process rules (here: one approver instead of
+  two), write down why and who agreed in the same turn. It was done here
+  (decision log, 2026-11-28), and that is what lets this entry cite it.
+- Full detail and findings: `docs/phase-writeups/session-2026-11-28-alert-fixes.md`.
